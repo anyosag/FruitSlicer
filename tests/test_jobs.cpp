@@ -606,7 +606,11 @@ TEST_CASE("Windows: a read-only old file is replaced once you have said to", "[j
     const std::string to = (dir / "print.goo").string(), from = partPath(to);
     put(to, "old");
     put(from, "new");
-    std::filesystem::permissions(to, std::filesystem::perms::owner_write, std::filesystem::perm_options::remove);
+    // Windows marks a file read-only once no one may write it.
+    const auto writable = std::filesystem::perms::owner_write | std::filesystem::perms::group_write |
+                          std::filesystem::perms::others_write;
+    std::filesystem::permissions(to, writable, std::filesystem::perm_options::remove);
+    REQUIRE((GetFileAttributesW(std::filesystem::path(to).wstring().c_str()) & FILE_ATTRIBUTE_READONLY) != 0);
     replaceFile(from, to);
     CHECK(got(to) == "new");
     CHECK(names(dir) == std::set<std::string>{"print.goo"});
