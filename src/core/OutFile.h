@@ -5,18 +5,27 @@
 // stick must not leave a silently truncated file).
 //
 // With `atomic`, data goes to "<path>.part" and only replaces `path` when
-// commit() succeeds; if the object is destroyed first (an exception, a
-// cancelled job) the partial file is deleted.
+// commit() succeeds (by replaceFile below); if the object is destroyed first
+// (an exception, a cancelled job) the partial file is deleted. `Staged` is
+// the same, except that commit() leaves the finished file at "<path>.part":
+// its caller reads it back first, then puts it in place with replaceFile.
+//
+// Write errors throw std::system_error, so a full drive can be told apart.
 
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <string>
+#include <system_error>
+#include <utility>
 
 namespace fruit {
 
 class OutFile {
 public:
-    explicit OutFile(std::string path, bool atomic = false);
+    enum class Mode { Direct, Atomic, Staged };
+    explicit OutFile(std::string path, Mode mode = Mode::Direct);
+    OutFile(std::string path, bool atomic) : OutFile(std::move(path), atomic ? Mode::Atomic : Mode::Direct) {}
     ~OutFile();
     OutFile(const OutFile&) = delete;
     OutFile& operator=(const OutFile&) = delete;
@@ -24,18 +33,48 @@ public:
     void write(const void* data, size_t bytes);
     void seek(std::int64_t offset);  // absolute position (64-bit: Windows' long is 32)
     // Flushes, forces the data onto the device (fsync; F_FULLFSYNC on macOS; _commit on Windows)
-    // and closes. For atomic files, then renames over the final path.
+    // and closes. For atomic files, then puts the file in place of `path` (replaceFile).
     void commit(bool sync_to_device = false);
 
     const std::string& path() const { return path_; }
+    // Where the data is written: `path`, or "<path>.part".
+    const std::string& writePath() const { return write_path_; }
 
 private:
     [[noreturn]] void fail(const char* what);
     void discard() noexcept;
 
     std::string path_;       // final path
-    std::string write_path_; // path being written (".part" when atomic)
+    std::string write_path_; // path being written (".part" when atomic or staged)
+    Mode mode_;
     std::FILE* f_ = nullptr;
 };
+
+// "<path>.part": where an atomic or staged OutFile writes the file for `path`.
+std::string partPath(const std::string& path);
+
+// Puts the finished file `from` in the place of `to`, in the same folder,
+// replacing a file already there. The new file is whole before anything
+// happens to the old one, and the old one is never lost: when it can't be
+// replaced it is kept as it was, `from` is removed, and this throws with the
+// reason. A rename over the old file comes first (all at once, where the
+// file system can). Where that is refused (on Windows while another program
+// has the old file open; on a file system that won't rename over a file),
+// the old file is moved aside, the new one takes its name, and the old one
+// is deleted, or put back if the new one could not take its name. If even
+// that fails, both files are kept and the message says under which names.
+// A folder at `to` is never replaced.
+void replaceFile(const std::string& from, const std::string& to);
+
+// One rename of `from` to `to`, replacing a file at `to` where the system
+// allows; the error, if any. On Windows a rename refused while another
+// program (a virus scanner, the search indexer) has one of the files open
+// is tried again for up to about two seconds.
+std::error_code renameFile(const std::string& from, const std::string& to);
+
+// replaceFile with its renames done by `rename` (tests stand in for a file
+// system that refuses some of them).
+using RenameFn = std::function<std::error_code(const std::string& from, const std::string& to)>;
+void replaceFile(const std::string& from, const std::string& to, const RenameFn& rename);
 
 }  // namespace fruit

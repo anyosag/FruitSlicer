@@ -2817,7 +2817,14 @@ void App::savePrint() {
 #endif
     if (drive_choice_ >= 0 && drive_choice_ < static_cast<int>(drives_.size())) {
         const platform::Volume& v = drives_[static_cast<std::size_t>(drive_choice_)];
-        savePrintTo((std::filesystem::path(v.path) / name).string(), v.name);
+        const std::string path = (std::filesystem::path(v.path) / name).string();
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(path, ec)) {
+            // One of that name is on the drive already: Replace or Cancel.
+            replace_ = ReplaceDialog{true, path, v.name};
+            return;
+        }
+        savePrintTo(path, v.name);
         return;
     }
     const char* docs = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS);
@@ -2836,7 +2843,15 @@ void App::savePrint() {
 
 void App::savePrintAfterAsking() {
     orientation_asked_ = true;
+    orientation_ask_ = false;  // answered (the next question may be about replacing a file)
     savePrint();
+}
+
+void App::answerReplace(bool replace) {
+    const ReplaceDialog asked = replace_;
+    replace_ = ReplaceDialog{};
+    // The new file is written and checked before the old one goes.
+    if (replace && !asked.path.empty()) savePrintTo(asked.path, asked.drive);
 }
 
 void App::savePrintTo(const std::string& path, const std::string& drive, bool to_send) {
@@ -4473,6 +4488,7 @@ void App::frame() {
     dialogs::health(*this);
     dialogs::shortcuts(*this, shortcuts_open_);
     screens::parts::orientationQuestion(*this);
+    screens::parts::replaceDialog(*this);
 #if FRUIT_WIFI
     screens::parts::sendDialog(*this);
 #endif

@@ -11,6 +11,8 @@
     {"save_to": "@demo"}, {"wait": "jobs"}, {"shot": "b3_print_saved"},
     {"saved": "back"}, {"drive": "ELEGOO"}, {"shot": "b3_print_drive"},
     {"save": true}, {"wait": "jobs"}, {"shot": "b3_print_saved_drive"},
-    {"saved": "back"}, {"exposures": [0, 0]}, {"sample": "@demo-sample"}, {"shot": "b3_print_sample"}
+    {"saved": "back"}, {"exposures": [0, 0]}, {"sample": "@demo-sample"}, {"shot": "b3_print_sample"},
+    {"save": true}, {"shot": "b3_print_replace"}, {"replace": false},
+    {"save": true}, {"replace": true}, {"wait": "jobs"}, {"shot": "b3_print_replaced"}
   ]
 }

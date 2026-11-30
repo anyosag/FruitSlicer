@@ -88,7 +88,7 @@ GooExportResult exportGooLayers(const LayerStack& layers, const TriangleMesh* pr
     view.size = kGooBigPreview;
     h.big_preview = toRgb565BE(renderPreviewRgb(pm, {}, view));
 
-    GooWriter writer(path, h);
+    GooWriter writer(path, h, o.staged ? OutFile::Mode::Staged : OutFile::Mode::Atomic);
     const unsigned threads = resolveThreads(o.threads);
     const size_t chunk = std::max<size_t>(threads * 4, 8);
     const double total = static_cast<double>(std::max<size_t>(layers.size(), 1));
@@ -124,7 +124,7 @@ GooExportResult exportGooLayers(const LayerStack& layers, const TriangleMesh* pr
     h.volume = static_cast<float>(res.volume_mm3);
     h.weight = static_cast<float>(res.volume_mm3 / 1000.0 * o.resin_density);
     writer.finish(h, o.sync_to_device);
-    res.bytes = std::filesystem::file_size(path);
+    res.bytes = std::filesystem::file_size(o.staged ? partPath(path) : path);
     res.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return res;
 }

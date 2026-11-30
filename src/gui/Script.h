@@ -64,10 +64,13 @@
 //     "Show risk" paint: what may not print, or where it may break
 //   {"advanced": "open" | "close" | "reset" | "apply"} {"setting": [key, value]} (keys: advancedSettings())
 //   {"exposures": [normal_s, bottom_s]} {"sample": path | "@demo-sample"} (a 0.03 mm print file)
-//   {"drive": name} adds a stand-in USB drive (a folder) and picks it
-//   {"save": true} as the Save .goo button (asks about orientation once; with no drive, a dialog)
+//   {"drive": name} adds a stand-in USB drive (an empty folder) and picks it; {"drive": "/abs/path"}
+//     picks the drive mounted there, as the system lists it (a disk image, for a real FAT32 or exFAT)
+//   {"save": true} as the Save .goo button (asks about orientation once; with no drive, a dialog;
+//     on a drive that has a file of that name, "Replace … on …?")
 //   {"save_to": path | "@demo"} saves straight to a path, no questions; {"saved": "back"}
 //   {"answer": "save_anyway" | "cancel"} the orientation question
+//   {"replace": true | false} "Replace … on …?": Replace, or Cancel
 //   {"mock_printer": true | "silent"} a printer on loopback (or none answering); {"search": true}
 //   {"save_target": "wifi" | "folder"}
 //   {"printer": n (1-based)} {"start_print": bool} {"send": "go" | "close"}

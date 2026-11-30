@@ -617,6 +617,15 @@ public:
     void savePrint();                                     // asks where (and once about orientation)
     void savePrintAfterAsking();                          // "Save anyway" in the orientation question
     void savePrintTo(const std::string& path, const std::string& drive, bool to_send = false);
+    // "Replace … on …?": saving to a drive that has a file of that name
+    // already asks first (a folder you choose asks in the system's dialog).
+    struct ReplaceDialog {
+        bool open = false;
+        std::string path;   // the file on the drive
+        std::string drive;  // the drive's name
+    };
+    ReplaceDialog& replaceDialog() { return replace_; }
+    void answerReplace(bool replace);  // Replace, or Cancel (the old file stays as it was)
     void ejectDrive();                         // the drive the print file was saved to
     void ejectDrive(const std::string& path);  // any drive of drives(), by where it is mounted
     bool canEject() const;                     // nothing is being written (the collisions check gives way)
@@ -1047,6 +1056,7 @@ private:
     int drive_choice_ = -1;
     double drives_checked_ = -1;  // when the drive list was last read (seconds)
     bool orientation_ask_ = false, orientation_asked_ = false;
+    ReplaceDialog replace_;
     bool send_wifi_ = false;
 #if FRUIT_WIFI
     SendDialog send_;

@@ -140,6 +140,7 @@ void savedView(App& app, Document& doc, ImVec2 size);
 bool showingSaved(const Document& doc);
 // Dialogs, drawn with the other dialogs.
 void orientationQuestion(App& app);  // "save before checking the image orientation?"
+void replaceDialog(App& app);        // "Replace … on …?" (a file of that name is on the drive)
 void sendDialog(App& app);           // "Send to the printer" over Wi-Fi
 void unsavedDialog(App& app);        // "Save … before closing?"
 void relinkDialog(App& app);         // "Where is … now?"

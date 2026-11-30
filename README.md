@@ -182,7 +182,11 @@ times you type. It shows the print time, resin and layer count. **Save
 SatelLite file uses another layer height, the layers are cut again at that
 height so the exposures fit. Then it reads the whole file back: every
 layer's checksum, no grey pixels, and the decoded volume against what was
-written. The drive can be ejected from the app, and **Export STL** writes
+written. If the drive already has a file of that name, it asks before
+replacing it. The new file is written and read back beside the old one,
+which goes only once the new one has read back good, so a save that fails
+or is cancelled leaves the old file as it was. The drive can be ejected
+from the app, and **Export STL** writes
 the model with its supports for another slicer. Until the image-orientation
 check has confirmed it, the app asks once per launch before saving, because
 a wrong guess prints mirrored.

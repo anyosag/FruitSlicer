@@ -23,6 +23,10 @@ struct GooExportOptions {
     // reproduces the print time SatelLite 1.0.2.43 wrote for its 16K file.
     double motion_seconds_per_layer = 2.4;
     bool sync_to_device = false;    // force the data onto the drive (USB sticks)
+    // Leave the finished file at "<path>.part" (fruit::partPath) for the
+    // caller to read back and put in place with fruit::replaceFile, rather
+    // than replacing `path` straight away.
+    bool staged = false;
     std::string file_time;          // "yyyy-MM-dd HH:mm:ss" to stamp; empty: now (fixed for reproducible files)
 };
 
@@ -36,7 +40,7 @@ struct GooExportResult {
 
 // Slices `mesh` at the header's layer height, then writes the file. Reports
 // stages "slice" (first 30 %) and "rasterize". On error or cancel no file is
-// left at `path` (a previous file there is kept).
+// left at `path` (a previous file there is kept), nor at "<path>.part".
 GooExportResult exportGoo(const TriangleMesh& mesh, GooHeader header, const RasterGrid& grid,
                           const GooExportOptions& o, const std::string& path,
                           const JobControl& ctl = JobControl::none());

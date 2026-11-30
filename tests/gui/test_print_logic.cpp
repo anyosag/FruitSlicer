@@ -3,10 +3,16 @@
 // The Print step's logic: settings, the plan, saving and reading back.
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <set>
 #include <string>
+#include <system_error>
 
 #include "Document.h"
 #include "Layers.h"
@@ -155,6 +161,161 @@ TEST_CASE("Print: cancelling while the file is read back leaves no file", "[gui]
     CHECK_THROWS_AS(savePrint(*doc, lr, {}, p, path, false, *ctl), fruit::Cancelled);
     CHECK(verifying);
     CHECK_FALSE(std::filesystem::exists(path));
+}
+
+namespace {
+
+void put(const std::string& path, const std::string& text) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f << text;
+}
+
+std::string got(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+std::set<std::string> names(const std::filesystem::path& dir) {
+    std::set<std::string> out;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) out.insert(e.path().filename().string());
+    return out;
+}
+
+// A folder of this case's own with an old print file in it, as on a USB
+// drive that has one of that name already.
+std::string oldFileIn(const char* folder) {
+    const auto dir = tmp(folder);
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string path = (dir / "box.goo").string();
+    put(path, "the old print file");
+    return path;
+}
+
+struct BoxToSave {
+    std::shared_ptr<Document> doc = box();
+    LayerResult lr = sliceLayers(*doc, {}, 0.0, fruit::JobControl::none());
+    PrintPlan plan;
+    BoxToSave() {
+        PrintSettings s;
+        s.exposure = 2.5;
+        s.bottom_exposure = 30;
+        plan = planPrint(*doc, lr, 1.0, s);
+    }
+};
+
+// A control that cancels the first time `stage` reports.
+std::shared_ptr<fruit::JobControl> cancelAt(const std::string& stage, bool& reached) {
+    auto ctl = std::make_shared<fruit::JobControl>();
+    *ctl = fruit::JobControl([w = std::weak_ptr<fruit::JobControl>(ctl), stage, &reached](std::string_view s, double) {
+        if (s == stage && !reached) {
+            reached = true;
+            if (auto c = w.lock()) c->cancel();
+        }
+    });
+    return ctl;
+}
+
+}  // namespace
+
+TEST_CASE("Print: saving over a file of that name replaces it once the new one is written and read back",
+          "[gui][print][replace]") {
+    const BoxToSave b;
+    REQUIRE(b.plan.ready);
+    const std::string path = oldFileIn("replace_ok");
+    const SaveResult r = savePrint(*b.doc, b.lr, {}, b.plan, path, true, fruit::JobControl::none());
+    CHECK(r.good);
+    CHECK(r.path == path);
+    CHECK(r.written.layers == 160);
+    CHECK(r.written.bytes == std::filesystem::file_size(path));
+    CHECK(fruit::readGooHeader(path).layer_count == 160);  // the new file, whole
+    CHECK(names(std::filesystem::path(path).parent_path()) == std::set<std::string>{"box.goo"});  // no .part, no .old
+}
+
+TEST_CASE("Print: cancelling a save over a file keeps the old file as it was", "[gui][print][replace]") {
+    const BoxToSave b;
+    REQUIRE(b.plan.ready);
+    const std::string stage = GENERATE(std::string("rasterize"), std::string("verify"));  // writing, reading back
+    const std::string path = oldFileIn("replace_cancel");
+    bool reached = false;
+    const auto ctl = cancelAt(stage, reached);
+    CHECK_THROWS_AS(savePrint(*b.doc, b.lr, {}, b.plan, path, false, *ctl), fruit::Cancelled);
+    CHECK(reached);
+    CHECK(got(path) == "the old print file");
+    CHECK(names(std::filesystem::path(path).parent_path()) == std::set<std::string>{"box.goo"});
+}
+
+TEST_CASE("Print: a new file that doesn't read back as written never replaces the old one", "[gui][print][replace]") {
+    const BoxToSave b;
+    REQUIRE(b.plan.ready);
+    // A writer whose file decodes to half the volume it reports: as if the drive had lost data.
+    auto badWrite = [&](const std::string& path) {
+        return [&b, path](const fruit::JobControl& c) {
+            fruit::GooExportOptions o;
+            o.staged = true;
+            fruit::GooExportResult res = fruit::exportGooLayers(*b.lr.layers, nullptr, b.plan.setup.header,
+                                                                b.plan.setup.grid, o, path, c.sub(0.0, 0.85));
+            res.volume_mm3 *= 2;
+            return res;
+        };
+    };
+    const std::string path = oldFileIn("replace_bad");
+    try {
+        saveChecked(path, fruit::JobControl::none(), badWrite(path));
+        FAIL("no error");
+    } catch (const std::runtime_error& e) {
+        CHECK_THAT(e.what(), ContainsSubstring("did not read back as it was written"));
+        CHECK_THAT(e.what(), ContainsSubstring("The box.goo that was already there is as it was."));
+    }
+    CHECK(got(path) == "the old print file");
+    CHECK(names(std::filesystem::path(path).parent_path()) == std::set<std::string>{"box.goo"});
+    // With nothing there, it is saved, and the result says what is wrong with it (the Saved page warns).
+    std::filesystem::remove(path);
+    const SaveResult r = saveChecked(path, fruit::JobControl::none(), badWrite(path));
+    CHECK_FALSE(r.good);
+    CHECK_FALSE(r.volume_matches);
+    CHECK(std::filesystem::exists(path));
+}
+
+TEST_CASE("Print: a save over a file that fails says the old file is as it was", "[gui][print][replace]") {
+    const std::string path = oldFileIn("replace_fails");
+    auto failWith = [](std::exception_ptr e) {
+        return [e](const fruit::JobControl&) -> fruit::GooExportResult { std::rethrow_exception(e); };
+    };
+    auto message = [&](std::exception_ptr e) {
+        try {
+            saveChecked(path, fruit::JobControl::none(), failWith(e));
+        } catch (const std::runtime_error& err) {
+            return std::string(err.what());
+        }
+        return std::string("(no error)");
+    };
+    // A full drive: both files must fit while the new one is checked.
+    const std::string full = message(std::make_exception_ptr(
+        std::system_error(std::make_error_code(std::errc::no_space_on_device), "cannot write " + path)));
+    CHECK_THAT(full, ContainsSubstring("isn't room on the drive for the new file next to the old one"));
+    CHECK_THAT(full, ContainsSubstring("The box.goo that was already there is as it was."));
+    // Any other error keeps its reason.
+    const std::string io = message(std::make_exception_ptr(std::runtime_error("cannot write " + path + ": I/O error")));
+    CHECK(io == "cannot write " + path + ": I/O error. The box.goo that was already there is as it was.");
+    CHECK(got(path) == "the old print file");
+    // With no file there, nothing is added.
+    std::filesystem::remove(path);
+    CHECK(message(std::make_exception_ptr(std::runtime_error("cannot write x: I/O error"))) ==
+          "cannot write x: I/O error");
+}
+
+TEST_CASE("Print: a test plate saved over an older one replaces it", "[gui][print][replace]") {
+    fruit::GooPrintRequest req;
+    req.exposure = 2.5;
+    req.bottom_exposure = 30;
+    const fruit::GooPrintSetup setup = fruit::buildGooSetup(fruit::PrinterProfile::saturn4Ultra16k(), req);
+    const std::string path = oldFileIn("replace_plate");
+    const SaveResult r =
+        saveMeshPrint(fruit::makeBox({-5, -5, 0}, {5, 5, 1}), setup, path, false, fruit::JobControl::none());
+    CHECK(r.good);
+    CHECK(fruit::readGooHeader(path).layer_count == r.written.layers);
+    CHECK(names(std::filesystem::path(path).parent_path()) == std::set<std::string>{"box.goo"});
 }
 
 namespace {

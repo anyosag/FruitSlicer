@@ -7,12 +7,14 @@
 #include <cmath>
 #include <cwchar>
 #include <filesystem>
+#include <functional>
 #include <stdexcept>
 #include <system_error>
 
 #include "Document.h"
 #include "Hollows.h"
 #include "Layers.h"
+#include "core/OutFile.h"
 #include "raster/Rasterizer.h"
 #include "support/SupportSettings.h"
 
@@ -167,42 +169,108 @@ PrintPlan planPrint(const Document& doc, const LayerResult& layers, double raft_
     return p;
 }
 
+namespace {
+
+// "a. b", without doubling a full stop that `a` already has.
+std::string sentences(std::string a, const std::string& b) {
+    while (!a.empty() && (a.back() == ' ' || a.back() == '\n' || a.back() == '\r')) a.pop_back();
+    if (!a.empty() && a.back() != '.') a += '.';
+    return a.empty() ? b : a + " " + b;
+}
+
+std::string keptNote(const std::string& path) {
+    return "The " + std::filesystem::path(path).filename().string() + " that was already there is as it was.";
+}
+
+// Rethrows the error being handled, saying so when the file that was
+// already at `path` is still there, untouched.
+[[noreturn]] void rethrowSaying(const std::string& path, bool replacing) {
+    std::error_code ec;
+    const bool kept = replacing && std::filesystem::is_regular_file(path, ec);
+    try {
+        throw;
+    } catch (const fruit::Cancelled&) {
+        throw;
+    } catch (const std::system_error& e) {
+        if (kept && e.code() == std::errc::no_space_on_device)
+            throw std::runtime_error("There isn't room on the drive for the new file next to the old one, which "
+                                     "stays until the new one is written and checked. " +
+                                     keptNote(path) + " Make room on the drive, then save again.");
+        if (kept) throw std::runtime_error(sentences(e.what(), keptNote(path)));
+        throw;
+    } catch (const std::exception& e) {
+        if (kept) throw std::runtime_error(sentences(e.what(), keptNote(path)));
+        throw;
+    }
+}
+
+}  // namespace
+
+SaveResult saveChecked(const std::string& path, const fruit::JobControl& ctl,
+                       const std::function<fruit::GooExportResult(const fruit::JobControl&)>& write) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::error_code ec;
+    const bool replacing = std::filesystem::is_regular_file(path, ec);
+    const std::string part = fruit::partPath(path);
+    SaveResult r;
+    r.path = part;  // read back where it was written
+    try {
+        r.written = write(ctl);
+        readBack(r, ctl.sub(0.85, 1.0));
+    } catch (...) {
+        rethrowSaying(path, replacing);
+    }
+    if (replacing && !r.good) {
+        // Not worth the file it would replace.
+        std::filesystem::remove(part, ec);
+        throw std::runtime_error("The new file did not read back as it was written, so it was not kept. " +
+                                 keptNote(path) + " Save it again. If it fails twice, the drive may be failing: "
+                                 "try another one.");
+    }
+    try {
+        fruit::replaceFile(part, path);
+    } catch (...) {
+        rethrowSaying(path, replacing);
+    }
+    r.path = path;
+    r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return r;
+}
+
 SaveResult savePrint(const Document& doc, const LayerResult& layers, const fruit::TriangleMesh& supports,
                      const PrintPlan& plan, const std::string& path, bool removable, const fruit::JobControl& ctl) {
     if (!plan.ready) throw std::runtime_error(plan.why_not);
-    const auto t0 = std::chrono::steady_clock::now();
-    SaveResult r;
-    r.path = path;
-    fruit::TriangleMesh all = doc.placed();
-    all.append(supports);
-    fruit::GooExportOptions o;
-    o.sync_to_device = removable;
-    o.resin_density = plan.density;
-    // On the plate: the height correction's layers, at the print file's height.
-    const int base = baseLayers(doc, fruit::gooLayerHeight(plan.setup.header));
-    if (plan.reslice && layers.hollow) {
-        // The same again at the sample's layer height: the model hollowed
-        // or filled as before, with the same holes, and the supports.
-        const double h = fruit::gooLayerHeight(plan.setup.header);
-        HollowChoices c = layers.hollow->choices;
-        c.auto_holes = false;
-        const HollowPlan again = planHollow(doc, c, layers.hollow->holes, h, ctl.sub(0.0, 0.3));
-        fruit::LayerStack print =
-            fruit::unionLayers(*again.layers, fruit::sliceModel(supports, h, nullptr, 0, ctl.sub(0.3, 0.4)));
-        fruit::addBaseLayers(print, base);
-        r.written = fruit::exportGooLayers(print, &all, plan.setup.header, plan.setup.grid, o, path, ctl.sub(0.4, 0.85));
-    } else if (plan.reslice) {
-        // The sample's exposures are for its layer height: cut the layers again.
-        fruit::LayerStack print = fruit::sliceModel(all, fruit::gooLayerHeight(plan.setup.header), nullptr, 0, ctl.sub(0.0, 0.4));
-        fruit::addBaseLayers(print, base);
-        r.written = fruit::exportGooLayers(print, &all, plan.setup.header, plan.setup.grid, o, path, ctl.sub(0.4, 0.85));
-    } else {
-        r.written = fruit::exportGooLayers(*layers.layers, &all, plan.setup.header, plan.setup.grid, o, path,
-                                           ctl.sub(0.0, 0.85));
-    }
-    readBack(r, ctl.sub(0.85, 1.0));
-    r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    return r;
+    return saveChecked(path, ctl, [&](const fruit::JobControl& c) {
+        fruit::TriangleMesh all = doc.placed();
+        all.append(supports);
+        fruit::GooExportOptions o;
+        o.sync_to_device = removable;
+        o.resin_density = plan.density;
+        o.staged = true;
+        // On the plate: the height correction's layers, at the print file's height.
+        const int base = baseLayers(doc, fruit::gooLayerHeight(plan.setup.header));
+        if (plan.reslice && layers.hollow) {
+            // The same again at the sample's layer height: the model hollowed
+            // or filled as before, with the same holes, and the supports.
+            const double h = fruit::gooLayerHeight(plan.setup.header);
+            HollowChoices hc = layers.hollow->choices;
+            hc.auto_holes = false;
+            const HollowPlan again = planHollow(doc, hc, layers.hollow->holes, h, c.sub(0.0, 0.3));
+            fruit::LayerStack print =
+                fruit::unionLayers(*again.layers, fruit::sliceModel(supports, h, nullptr, 0, c.sub(0.3, 0.4)));
+            fruit::addBaseLayers(print, base);
+            return fruit::exportGooLayers(print, &all, plan.setup.header, plan.setup.grid, o, path, c.sub(0.4, 0.85));
+        }
+        if (plan.reslice) {
+            // The sample's exposures are for its layer height: cut the layers again.
+            fruit::LayerStack print =
+                fruit::sliceModel(all, fruit::gooLayerHeight(plan.setup.header), nullptr, 0, c.sub(0.0, 0.4));
+            fruit::addBaseLayers(print, base);
+            return fruit::exportGooLayers(print, &all, plan.setup.header, plan.setup.grid, o, path, c.sub(0.4, 0.85));
+        }
+        return fruit::exportGooLayers(*layers.layers, &all, plan.setup.header, plan.setup.grid, o, path,
+                                      c.sub(0.0, 0.85));
+    });
 }
 
 void readBack(SaveResult& r, const fruit::JobControl& ctl) {
@@ -223,15 +291,12 @@ void readBack(SaveResult& r, const fruit::JobControl& ctl) {
 
 SaveResult saveMeshPrint(const fruit::TriangleMesh& mesh, const fruit::GooPrintSetup& setup, const std::string& path,
                          bool removable, const fruit::JobControl& ctl) {
-    const auto t0 = std::chrono::steady_clock::now();
-    SaveResult r;
-    r.path = path;
-    fruit::GooExportOptions o;
-    o.sync_to_device = removable;
-    r.written = fruit::exportGoo(mesh, setup.header, setup.grid, o, path, ctl.sub(0.0, 0.85));
-    readBack(r, ctl.sub(0.85, 1.0));
-    r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    return r;
+    return saveChecked(path, ctl, [&](const fruit::JobControl& c) {
+        fruit::GooExportOptions o;
+        o.sync_to_device = removable;
+        o.staged = true;
+        return fruit::exportGoo(mesh, setup.header, setup.grid, o, path, c.sub(0.0, 0.85));
+    });
 }
 
 }  // namespace gui

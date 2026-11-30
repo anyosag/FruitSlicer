@@ -116,11 +116,12 @@ void decodeGooRle(const std::vector<uint8_t>& data, std::vector<uint8_t>& pixels
 
 // Streaming writer: header placeholder, layers in order, footer, then the
 // final header (with totals) is rewritten in place. Data goes to
-// "<path>.part" and replaces `path` only when finish() succeeds; a writer
-// destroyed before that (error, cancelled export) deletes the partial file.
+// "<path>.part" and replaces `path` only when finish() succeeds (staged: is
+// left there for its caller to check and put in place); a writer destroyed
+// before that (error, cancelled export) deletes the partial file.
 class GooWriter {
 public:
-    GooWriter(const std::string& path, const GooHeader& header);
+    GooWriter(const std::string& path, const GooHeader& header, OutFile::Mode mode = OutFile::Mode::Atomic);
     GooWriter(const GooWriter&) = delete;
     GooWriter& operator=(const GooWriter&) = delete;
 

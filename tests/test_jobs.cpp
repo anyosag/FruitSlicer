@@ -4,17 +4,33 @@
 // what a GUI needs to run engine work on a background thread.
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "ProcessTemp.h"
 #include "core/JobControl.h"
@@ -337,6 +353,314 @@ TEST_CASE("checked output: unfinished atomic files vanish; write errors throw", 
             f.write(big.data(), big.size());
             f.commit();
         }());
+    }
+#endif
+}
+
+namespace {
+
+void put(const std::string& path, const std::string& text) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f << text;
+}
+
+std::string got(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+// The names in a folder, sorted.
+std::set<std::string> names(const std::filesystem::path& dir) {
+    std::set<std::string> out;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) out.insert(e.path().filename().string());
+    return out;
+}
+
+// A fresh, empty folder of this test's own.
+std::filesystem::path emptyDir(const char* name) {
+    const auto dir = tmpDir() / name;
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    return dir;
+}
+
+// A file system whose renames succeed except where `refuse` says (then with
+// `why`); `seen` lists every rename asked for, as "from>to" file names.
+struct Renames {
+    std::function<bool(const std::string& from, const std::string& to)> refuse;
+    std::error_code why = std::make_error_code(std::errc::permission_denied);
+    std::vector<std::string> seen;
+    RenameFn fn() {
+        return [this](const std::string& from, const std::string& to) {
+            seen.push_back(std::filesystem::path(from).filename().string() + ">" +
+                           std::filesystem::path(to).filename().string());
+            if (refuse && refuse(from, to)) return why;
+            return renameFile(from, to);
+        };
+    }
+};
+
+bool endsWith(const std::string& s, const std::string& end) {
+    return s.size() >= end.size() && s.compare(s.size() - end.size(), end.size(), end) == 0;
+}
+
+}  // namespace
+
+TEST_CASE("replacing a file: the new one takes the old one's name, with nothing left beside it", "[jobs]") {
+    const auto dir = emptyDir("replace_plain");
+    const std::string to = (dir / "print.goo").string(), from = partPath(to);
+    CHECK(endsWith(from, "print.goo.part"));
+    put(from, "first");
+    replaceFile(from, to);  // nothing there yet
+    CHECK(got(to) == "first");
+    put(from, "second");
+    replaceFile(from, to);  // over the first
+    CHECK(got(to) == "second");
+    CHECK(names(dir) == std::set<std::string>{"print.goo"});
+    // An atomic OutFile is put in place the same way.
+    {
+        OutFile f(to, true);
+        f.write("third", 5);
+        f.commit();
+    }
+    CHECK(got(to) == "third");
+    CHECK(names(dir) == std::set<std::string>{"print.goo"});
+}
+
+TEST_CASE("replacing a file where renaming over it is refused: the old one goes aside, then away", "[jobs]") {
+    // FAT32 and exFAT drivers may refuse to rename over a file, and Windows
+    // does while another program has it open.
+    const auto dir = emptyDir("replace_aside");
+    const std::string to = (dir / "print.goo").string(), from = partPath(to);
+    put(to, "old");
+    put(from, "new");
+    Renames r;
+    r.refuse = [](const std::string&, const std::string& t) { return std::filesystem::exists(t); };
+    replaceFile(from, to, r.fn());
+    CHECK(got(to) == "new");
+    CHECK(names(dir) == std::set<std::string>{"print.goo"});  // the old one was deleted once the new one was in
+    CHECK(r.seen == std::vector<std::string>{"print.goo.part>print.goo", "print.goo>print.goo.old",
+                                             "print.goo.part>print.goo"});
+    // A file of yours called print.goo.old is left alone: the old one waits under another name.
+    put(to, "old");
+    put(from, "newer");
+    put(to + ".old", "yours");
+    r.seen.clear();
+    replaceFile(from, to, r.fn());
+    CHECK(got(to) == "newer");
+    CHECK(got(to + ".old") == "yours");
+    CHECK(names(dir) == std::set<std::string>{"print.goo", "print.goo.old"});
+    CHECK(r.seen[1] == "print.goo>print.goo.old2");
+}
+
+TEST_CASE("a file that can't be replaced is kept as it was, and the error says why", "[jobs]") {
+    const auto dir = emptyDir("replace_refused");
+    const std::string to = (dir / "print.goo").string(), from = partPath(to);
+    const std::string denied = std::make_error_code(std::errc::permission_denied).message();
+    auto again = [&] {
+        put(to, "old");
+        put(from, "new");
+    };
+    auto message = [&](const RenameFn& fn) {
+        try {
+            replaceFile(from, to, fn);
+        } catch (const std::runtime_error& e) {
+            return std::string(e.what());
+        }
+        return std::string("(no error)");
+    };
+
+    SECTION("every rename refused") {
+        again();
+        Renames r;
+        r.refuse = [](const std::string&, const std::string&) { return true; };
+        const std::string m = message(r.fn());
+        CHECK_THAT(m, Catch::Matchers::ContainsSubstring("cannot replace " + to + ": " + denied));
+        CHECK_THAT(m, !Catch::Matchers::ContainsSubstring("Undefined error"));  // the cleanup's own result, before
+        CHECK(got(to) == "old");
+        CHECK(names(dir) == std::set<std::string>{"print.goo"});  // the new one removed
+    }
+    SECTION("the new one refused its name once the old one was aside: the old one goes back") {
+        again();
+        Renames r;
+        int from_to = 0;
+        r.refuse = [&](const std::string& f, const std::string& t) {
+            return f == from && t == to && ++from_to <= 2;  // over the old one, then into its empty place
+        };
+        r.why = std::make_error_code(std::errc::io_error);
+        const std::string m = message(r.fn());
+        CHECK_THAT(m, Catch::Matchers::ContainsSubstring(std::make_error_code(std::errc::io_error).message()));
+        CHECK(got(to) == "old");
+        CHECK(names(dir) == std::set<std::string>{"print.goo"});
+        CHECK(r.seen.back() == "print.goo.old>print.goo");
+    }
+    SECTION("nor could the old one go back: both are kept, and the message says where") {
+        again();
+        Renames r;
+        r.refuse = [&](const std::string& f, const std::string&) { return f != to; };  // only the old one moves
+        const std::string m = message(r.fn());
+        CHECK_THAT(m, Catch::Matchers::ContainsSubstring("the old file is kept as print.goo.old and the new one as "
+                                                         "print.goo.part"));
+        CHECK(got(to + ".old") == "old");
+        CHECK(got(from) == "new");
+        CHECK_FALSE(std::filesystem::exists(to));
+    }
+    SECTION("a driver that drops the old file and then fails: the new one is tried again") {
+        again();
+        Renames r;
+        int calls = 0;
+        const int failures = GENERATE(1, 2);
+        r.refuse = [&](const std::string&, const std::string& t) {
+            if (++calls == 1) std::filesystem::remove(t);
+            return calls <= failures;
+        };
+        const std::string m = message(r.fn());
+        if (failures == 1) {
+            CHECK(m == "(no error)");
+            CHECK(got(to) == "new");
+        } else {  // still refused: the new one is never lost
+            CHECK_THAT(m, Catch::Matchers::ContainsSubstring("the new file is kept as print.goo.part"));
+            CHECK(got(from) == "new");
+        }
+    }
+    SECTION("nothing there and the rename refused: no file is left") {
+        std::filesystem::remove(to);
+        put(from, "new");
+        Renames r;
+        r.refuse = [](const std::string&, const std::string&) { return true; };
+        CHECK_THAT(message(r.fn()), Catch::Matchers::ContainsSubstring("cannot save " + to + ": " + denied));
+        CHECK(names(dir).empty());
+    }
+    SECTION("a folder of that name is never replaced") {
+        std::filesystem::remove(to);
+        std::filesystem::create_directories(std::filesystem::path(to) / "inside");
+        put(from, "new");
+        CHECK_THAT(message(renameFile), Catch::Matchers::ContainsSubstring("a folder has that name"));
+        CHECK(std::filesystem::is_directory(std::filesystem::path(to) / "inside"));
+        CHECK_FALSE(std::filesystem::exists(from));
+    }
+    SECTION("on the real file system, a new file that has gone leaves the old one as it was") {
+        put(to, "old");
+        std::filesystem::remove(from);
+        const std::string m = message(renameFile);
+        CHECK_THAT(m, Catch::Matchers::StartsWith("cannot replace " + to + ": "));
+        CHECK_THAT(m, !Catch::Matchers::ContainsSubstring("Undefined error"));
+        CHECK(got(to) == "old");
+        CHECK(names(dir) == std::set<std::string>{"print.goo"});
+    }
+}
+
+#if defined(_WIN32)
+namespace {
+
+// Another program holding a file open as many do: others may read and
+// write it, but not delete or rename it.
+struct HeldOpen {
+    HANDLE h;
+    explicit HeldOpen(const std::string& path)
+        : h(CreateFileW(std::filesystem::path(path).wstring().c_str(), GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+    ~HeldOpen() { close(); }
+    void close() {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        h = INVALID_HANDLE_VALUE;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("Windows: an old file held open for a moment is replaced once it is let go", "[jobs]") {
+    // A virus scanner or Explorer's preview looking at the file on the drive.
+    const auto dir = emptyDir("replace_held_briefly");
+    const std::string to = (dir / "print.goo").string(), from = partPath(to);
+    put(to, "old");
+    put(from, "new");
+    auto held = std::make_unique<HeldOpen>(to);
+    REQUIRE(held->h != INVALID_HANDLE_VALUE);
+    std::thread let_go([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        held->close();
+    });
+    replaceFile(from, to);
+    let_go.join();
+    CHECK(got(to) == "new");
+    CHECK(names(dir) == std::set<std::string>{"print.goo"});
+}
+
+TEST_CASE("Windows: an old file another program keeps open is kept as it was", "[jobs]") {
+    const auto dir = emptyDir("replace_held");
+    const std::string to = (dir / "print.goo").string(), from = partPath(to);
+    put(to, "old");
+    put(from, "new");
+    HeldOpen held(to);
+    REQUIRE(held.h != INVALID_HANDLE_VALUE);
+    CHECK_THROWS_WITH(replaceFile(from, to), Catch::Matchers::StartsWith("cannot replace " + to + ": "));
+    held.close();
+    CHECK(got(to) == "old");
+    CHECK(names(dir) == std::set<std::string>{"print.goo"});
+}
+
+TEST_CASE("Windows: a read-only old file is replaced once you have said to", "[jobs]") {
+    // Renaming over it is refused, but it can be moved aside and deleted.
+    const auto dir = emptyDir("replace_read_only");
+    const std::string to = (dir / "print.goo").string(), from = partPath(to);
+    put(to, "old");
+    put(from, "new");
+    std::filesystem::permissions(to, std::filesystem::perms::owner_write, std::filesystem::perm_options::remove);
+    replaceFile(from, to);
+    CHECK(got(to) == "new");
+    CHECK(names(dir) == std::set<std::string>{"print.goo"});
+}
+#endif
+
+TEST_CASE("staged output: the finished file waits at .part, and an unfinished one vanishes", "[jobs]") {
+    const auto dir = emptyDir("staged");
+    const std::string path = (dir / "print.goo").string();
+    put(path, "old");
+    {
+        OutFile f(path, OutFile::Mode::Staged);
+        CHECK(f.writePath() == partPath(path));
+        f.write("new", 3);
+        f.commit();
+    }
+    CHECK(got(path) == "old");  // untouched until its caller puts the new one in place
+    CHECK(got(partPath(path)) == "new");
+    {
+        OutFile f(path, OutFile::Mode::Staged);
+        f.write("x", 1);
+    }  // never committed
+    CHECK_FALSE(std::filesystem::exists(partPath(path)));
+    CHECK(got(path) == "old");
+    // A staged .goo export leaves the old file alone too, and says how big the new one is.
+    const TriangleMesh cube = makeBox({-5, -5, 0}, {5, 5, 2});
+    GooHeader h;
+    h.layer_height = 0.05f;
+    h.print.exposure = 2.5f;
+    h.print.bottom_exposure = 25.0f;
+    GooExportOptions o;
+    o.staged = true;
+    const GooExportResult r =
+        exportGoo(cube, h, RasterGrid::fromPrinter(PrinterProfile::saturn4Ultra16k()), o, path);
+    CHECK(got(path) == "old");
+    CHECK(r.bytes == std::filesystem::file_size(partPath(path)));
+    CHECK(r.layers == 40);
+}
+
+TEST_CASE("checked output: a full drive is told apart from other write errors", "[jobs]") {
+    // The Print step says what to do about a full drive; it needs to know.
+    CHECK_THROWS_AS(OutFile((tmpDir() / "no_such_dir" / "x.bin").string()), std::system_error);
+#if defined(__linux__)
+    if (std::filesystem::exists("/dev/full")) {
+        try {
+            OutFile f("/dev/full");
+            std::vector<char> big(1 << 20, 'x');
+            f.write(big.data(), big.size());
+            f.commit();
+            FAIL("no error");
+        } catch (const std::system_error& e) {
+            CHECK(e.code() == std::errc::no_space_on_device);
+            CHECK_THAT(std::string(e.what()), Catch::Matchers::StartsWith("cannot write /dev/full: "));
+        }
     }
 #endif
 }

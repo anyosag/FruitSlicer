@@ -1449,13 +1449,29 @@ int Script::run(App& app, const std::string& shot_dir, const std::function<std::
             continue;
         }
         if (step.contains("drive")) {
-            // A stand-in USB drive: a folder under the demo directory.
             platform::Volume v;
-            v.name = step["drive"].get<std::string>();
-            v.path = (demoDir() / v.name).string();
-            v.format = "MS-DOS (FAT32)";
-            v.free_bytes = 15'500'000'000ULL;
-            std::filesystem::create_directories(v.path);
+            const std::string d = step["drive"].get<std::string>();
+            if (std::filesystem::path(d).is_absolute()) {
+                // A drive mounted now, by where (a disk image, for a check on a
+                // real FAT32 or exFAT file system), as the system lists it.
+                bool found = false;
+                for (const platform::Volume& m : platform::removableVolumes())
+                    if (std::filesystem::path(m.path) == std::filesystem::path(d)) {
+                        v = m;
+                        found = true;
+                    }
+                if (!found) throw std::runtime_error("no USB drive is mounted at " + d);
+            } else {
+                // A stand-in USB drive: a folder under the demo directory, empty.
+                if (d.empty() || d == "." || d == ".." || d.find_first_of("/\\") != std::string::npos)
+                    throw std::runtime_error("a stand-in drive is named by one word, not " + d);
+                v.name = d;
+                v.path = (demoDir() / v.name).string();
+                v.format = "MS-DOS (FAT32)";
+                v.free_bytes = 15'500'000'000ULL;
+                std::filesystem::remove_all(v.path);
+                std::filesystem::create_directories(v.path);
+            }
             app.drives().push_back(v);
             app.driveChoice() = static_cast<int>(app.drives().size()) - 1;
             continue;
@@ -1568,6 +1584,12 @@ int Script::run(App& app, const std::string& shot_dir, const std::function<std::
             const auto& u = step["tip_undo"];
             if (u.is_string() && u.get<std::string>() == "all") app.undoAllTipEdits();
             else app.undoTipEdit(u.get<int>());
+            continue;
+        }
+        if (step.contains("replace")) {
+            // "Replace … on …?": true for Replace, false for Cancel.
+            if (!app.replaceDialog().open) throw std::runtime_error("no question about replacing a file is open");
+            app.answerReplace(step["replace"].get<bool>());
             continue;
         }
         if (step.contains("answer")) {

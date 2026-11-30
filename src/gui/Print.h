@@ -5,6 +5,7 @@
 // and saving it with a read-back check. No UI here.
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -124,14 +125,24 @@ struct SaveResult {
     double seconds = 0;
 };
 
-// Writes the print file (atomically; forced onto the drive when
-// `removable`), then reads it back. Progress: writing to 0.85, then
-// "verify". On failure or cancel no file is left at `path`.
+// Writes the print file (forced onto the drive when `removable`), reads it
+// back, then puts it at `path` (see saveChecked). Progress: writing to 0.85,
+// then "verify". On failure or cancel no new file is left, and a file that
+// was already at `path` is as it was.
 SaveResult savePrint(const Document& doc, const LayerResult& layers, const fruit::TriangleMesh& supports,
                      const PrintPlan& plan, const std::string& path, bool removable, const fruit::JobControl& ctl);
 // The same for a mesh already where it prints (a test plate).
 SaveResult saveMeshPrint(const fruit::TriangleMesh& mesh, const fruit::GooPrintSetup& setup, const std::string& path,
                          bool removable, const fruit::JobControl& ctl);
+// What both do. `write` writes the print file to fruit::partPath(path) (an
+// export with `staged` set), with progress to 0.85; it is read back there,
+// and only then put in place of `path` (fruit::replaceFile). So a file that
+// is already at `path` stays until the new one is whole and checked, and is
+// replaced only by one that read back good: otherwise the new one is removed
+// and this throws, saying the old one is as it was. With no file there, one
+// that read back with problems is put in place and the result says what.
+SaveResult saveChecked(const std::string& path, const fruit::JobControl& ctl,
+                       const std::function<fruit::GooExportResult(const fruit::JobControl&)>& write);
 // Reads back the print file at `r.path` and fills in the checks; a file
 // that can't be read, or a cancel, leaves no file.
 void readBack(SaveResult& r, const fruit::JobControl& ctl);

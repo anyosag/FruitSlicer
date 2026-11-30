@@ -444,7 +444,7 @@ GooVerifyResult verifyGoo(const std::string& path, const JobControl& ctl) {
 
 // ---------------------------------------------------------------- writer / reader
 
-GooWriter::GooWriter(const std::string& path, const GooHeader& header) : out_(path, /*atomic=*/true) {
+GooWriter::GooWriter(const std::string& path, const GooHeader& header, OutFile::Mode mode) : out_(path, mode) {
     const auto hb = serializeHeader(header);  // placeholder, rewritten by finish()
     out_.write(hb.data(), hb.size());
 }

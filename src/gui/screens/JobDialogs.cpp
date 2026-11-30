@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FruitSlicer contributors
-// "Save … before closing?" and "Where is … now?" (canvas boards "Unsaved"
-// and "Relink").
+// "Save … before closing?", "Where is … now?" (canvas boards "Unsaved"
+// and "Relink") and "Replace … on …?" (a print file of that name is on the
+// drive already).
 #include <imgui.h>
 
 #include <filesystem>
@@ -114,6 +115,32 @@ void relinkDialog(App& app) {
     ImGui::SameLine(0, 10);
     if (primaryButton(go, ImVec2(gw, 40))) app.relinkOpen();
     endDialog();
+}
+
+void replaceDialog(App& app) {
+    App::ReplaceDialog& r = app.replaceDialog();
+    if (!beginDialog("replace", r.open, 520)) return;
+    if (!r.open) ImGui::CloseCurrentPopup();
+    const std::string file = std::filesystem::path(r.path).filename().string();
+    text(("Replace " + file + " on " + (r.drive.empty() ? std::string("the drive") : r.drive) + "?").c_str(),
+         fonts().bold, size::DialogTitle, col::Text);
+    ImGui::Dummy(ImVec2(0, 2));
+    text(((r.drive.empty() ? std::string("The drive") : r.drive) + " already has a file called " + file +
+          ". Replacing it puts this print in its place.")
+             .c_str(),
+         fonts().regular, size::Body, col::TextSecondary, true);
+    text("The old file stays until the new one is written and checked, so if saving fails you still have it.",
+         fonts().regular, size::Help, col::TextMuted, true);
+    ImGui::Dummy(ImVec2(0, 10));
+    const float cw = width("Cancel", false), rw = width("Replace", true);
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 24 - rw - 10 - cw);
+    bool answered = false, replace = false;
+    if (secondaryButton("Cancel", ImVec2(cw, 40)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) answered = true;
+    ImGui::SameLine(0, 10);
+    if (primaryButton("Replace", ImVec2(rw, 40))) answered = replace = true;
+    if (answered) ImGui::CloseCurrentPopup();
+    endDialog();
+    if (answered) app.answerReplace(replace);
 }
 
 }  // namespace gui::screens::parts
