@@ -80,6 +80,15 @@ int runCli(std::vector<std::string> args, std::string& out, std::string& err,
     return rc;
 }
 
+// Polls until `done()` holds or `limit` has passed; returns done(). The limit
+// only ends a stuck run, so it is far longer than anything a loaded machine needs.
+template <class Pred>
+bool waitFor(Pred done, std::chrono::milliseconds limit = 20000ms) {
+    const auto give_up = std::chrono::steady_clock::now() + limit;
+    while (!done() && std::chrono::steady_clock::now() < give_up) std::this_thread::sleep_for(2ms);
+    return done();
+}
+
 }  // namespace
 
 TEST_CASE("MD5 matches the RFC 1321 test suite", "[net]") {
@@ -280,9 +289,19 @@ TEST_CASE("A WebSocket dropped during the upload is reopened for the start", "[n
     cfg.dropWebSocketsAfterUpload = true;
     MockPrinter mock(cfg);
     SdcpClient c("127.0.0.1", optionsFor(mock));
+    // The client's connect() returns as soon as the mock's 101 reply is on the
+    // wire, a moment before the mock has registered the socket, and the drop
+    // after the upload closes only the sockets it has registered. On a busy
+    // machine the upload can get there first: nothing is dropped, the client
+    // keeps its first connection and the count below reads 1 although the
+    // client is fine. So the test waits until the mock has the connection it
+    // means to drop; whether the client then reopens it is still checked below.
+    REQUIRE(waitFor([&] { return mock.webSocketsOpen() == 1; }));
     const auto r = c.upload(tempFile("drop.goo", 10000));
     c.startPrint(r.remotePath, fastStart());
     CHECK(mock.printing() == "/local/drop.goo");
+    // Exact once the start is done: the mock counts a connection before it
+    // reads anything on it, and the start needed answers from the second one.
     CHECK(mock.webSocketConnections() == 2);
     CHECK(mock.startRequests() == 1);  // the start was not sent twice
 }

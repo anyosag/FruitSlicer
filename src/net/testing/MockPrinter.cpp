@@ -367,6 +367,7 @@ int MockPrinter::cancelRequests() const { std::lock_guard l(mu_); return cancelR
 int MockPrinter::chunksReceived() const { std::lock_guard l(mu_); return chunks_; }
 int MockPrinter::rejectedRequests() const { std::lock_guard l(mu_); return rejected_; }
 int MockPrinter::webSocketConnections() const { return wsConnections_; }
+int MockPrinter::webSocketsOpen() const { std::lock_guard l(wsMu_); return int(sockets_.size()); }
 std::optional<std::string> MockPrinter::printing() const { std::lock_guard l(mu_); return printing_; }
 std::vector<int> MockPrinter::commandsSeen() const { std::lock_guard l(mu_); return commands_; }
 void MockPrinter::addFile(const std::string& p, const std::string& c) { std::lock_guard l(mu_); files_[p] = c; }

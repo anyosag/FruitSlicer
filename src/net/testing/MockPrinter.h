@@ -51,7 +51,8 @@ struct MockPrinterConfig {
     // so the upload) blocks: the stall a single-threaded mainboard could hit.
     std::size_t pushPaddingPerChunk = 0;
     // Close every WebSocket when an upload completes (the 16K's connections
-    // are reported to drop now and then).
+    // are reported to drop now and then). Only those the mock has registered
+    // by then: see webSocketsOpen().
     bool dropWebSocketsAfterUpload = false;
     // Drop the connection instead of answering Cmd 128, after (or without)
     // actually starting the print.
@@ -77,6 +78,11 @@ public:
     int chunksReceived() const;
     int rejectedRequests() const;  // bad envelope (wrong Topic/MainboardID/Id)
     int webSocketConnections() const;  // accepted so far
+    // Taken in by the mock and not closed yet. A client's connect() returns as
+    // soon as the 101 reply is on the wire, a moment before the mock's handler
+    // has registered the socket (and counted it above), so a test that means a
+    // drop to close its connection waits for this to reach the number it opened.
+    int webSocketsOpen() const;
     std::optional<std::string> printing() const;  // file being printed
     std::vector<int> commandsSeen() const;
     void addFile(const std::string& path, const std::string& content);

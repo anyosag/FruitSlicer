@@ -4,14 +4,36 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
-#include <chrono>
 #include <cmath>
+#include <ctime>
 
 #include "mesh/FlatFaces.h"
 #include "mesh/Primitives.h"
 
 using namespace fruit;
 using Catch::Approx;
+
+namespace {
+
+// CPU seconds this process has used. (MSVC's clock() is the wall clock, so
+// there it is elapsed time, as before.)
+double cpuSeconds() { return static_cast<double>(std::clock()) / CLOCKS_PER_SEC; }
+
+// A build with a sanitizer runs the same code several times slower.
+constexpr bool kSanitized =
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+    true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+    true;
+#else
+    false;
+#endif
+#else
+    false;
+#endif
+
+}  // namespace
 
 TEST_CASE("Flat faces: a box has six, each with its normal, area and centroid", "[flat]") {
     const TriangleMesh box = makeBox({0, 0, 0}, {10, 20, 30});
@@ -87,9 +109,21 @@ TEST_CASE("Flat faces: triangles that do not share corners still join", "[flat]"
 TEST_CASE("Flat faces: a 200 000 triangle mesh takes well under a second", "[flat]") {
     const TriangleMesh sphere = makeSphere({0, 0, 0}, 30, 447);  // about 200 000 triangles
     REQUIRE(sphere.faces.size() > 150000);
-    const auto t0 = std::chrono::steady_clock::now();
+    // This watches for findFlatFaces getting slower, not for a busy machine, so
+    // it counts the CPU time the call used, not the time that passed: ctest runs
+    // the cases side by side, and on a loaded machine the elapsed time doubles
+    // or worse with no change to the code. A sanitizer slows the call down by
+    // itself, by an amount that depends on the compiler: the thread-sanitizer
+    // job took 0.5 to 1.2 s for it on GitHub's machines (which differ from run
+    // to run) against a limit of 1 s, and a local Apple clang build is 11 times
+    // slower than its plain build. So a sanitizer build gets 10 times the limit;
+    // a slowdown that matters, like a search over all pairs of triangles, is
+    // still far beyond it.
+    const double limit = kSanitized ? 10.0 : 1.0;
+    const double t0 = cpuSeconds();
     const FlatFaces ff = findFlatFaces(sphere);
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    CHECK(s < 1.0);
+    const double s = cpuSeconds() - t0;
+    INFO("findFlatFaces used " << s << " s of CPU time; the limit is " << limit << " s");
+    CHECK(s < limit);
     CHECK(ff.faces.size() == 0);  // a ball has no flat face worth the name
 }
