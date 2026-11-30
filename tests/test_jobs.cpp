@@ -31,6 +31,12 @@
 #endif
 #include <windows.h>
 #endif
+#if defined(__APPLE__)
+#include <sys/xattr.h>
+
+#include <cstdlib>
+#include <cstring>
+#endif
 
 #include "ProcessTemp.h"
 #include "core/JobControl.h"
@@ -668,6 +674,163 @@ TEST_CASE("checked output: a full drive is told apart from other write errors", 
     }
 #endif
 }
+
+TEST_CASE("a file called ._<name> is left alone where the drive keeps attributes itself", "[jobs]") {
+    // As here: APFS on macOS, and every drive on Windows and Linux. Only on
+    // FAT32 and exFAT does macOS keep a file's attributes in one.
+    const auto dir = emptyDir("dot_underscore_kept");
+    const std::string path = (dir / "print.goo").string();
+    put((dir / "._print.goo").string(), "yours");
+    put((dir / "._print.goo.part").string(), "yours too");
+    {
+        OutFile f(path, OutFile::Mode::Atomic);
+        f.write("new", 3);
+        f.commit();
+    }
+    dropAppleDouble(path);
+    CHECK(got(path) == "new");
+    CHECK(got((dir / "._print.goo").string()) == "yours");
+    CHECK(got((dir / "._print.goo.part").string()) == "yours too");
+}
+
+#if defined(__APPLE__)
+namespace {
+
+std::string shellQuoted(const std::string& s) {
+    std::string out = "'";
+    for (const char c : s) out += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    return out + "'";
+}
+
+// A small disk image formatted as USB sticks are, mounted out of sight (no
+// Finder window, not among the app's drives) in a folder of this test's
+// own, for as long as this lives.
+struct DiskImage {
+    std::filesystem::path mount;
+    bool mounted = false;
+    DiskImage(const char* name, const std::string& format, const std::string& size) {
+        const auto dir = emptyDir(name);
+        mount = dir / "volume";
+        std::filesystem::create_directories(mount);
+        const std::string image = (dir / "image.dmg").string();
+        mounted = std::system(("hdiutil create -quiet -size " + size + " -fs " + shellQuoted(format) +
+                               " -volname FRUITTEST -layout NONE " + shellQuoted(image))
+                                  .c_str()) == 0 &&
+                  std::system(("hdiutil attach -quiet -nobrowse -noautoopen -mountpoint " +
+                               shellQuoted(mount.string()) + " " + shellQuoted(image))
+                                  .c_str()) == 0;
+    }
+    ~DiskImage() {
+        if (mounted) std::system(("hdiutil detach -quiet -force " + shellQuoted(mount.string())).c_str());
+    }
+    DiskImage(const DiskImage&) = delete;
+    DiskImage& operator=(const DiskImage&) = delete;
+};
+
+// Gives a file an extended attribute, as macOS gives every file an app
+// makes one (com.apple.provenance): on FAT32 and exFAT, a "._" file.
+bool tag(const std::string& path) {
+    return setxattr(path.c_str(), "org.fruitslicer.test", "1", 1, 0, XATTR_NOFOLLOW) == 0;
+}
+
+std::set<std::string> attributes(const std::string& path) {
+    char buf[4096];
+    const ssize_t n = listxattr(path.c_str(), buf, sizeof buf, XATTR_NOFOLLOW);
+    std::set<std::string> out;
+    for (ssize_t i = 0; i < n; i += static_cast<ssize_t>(std::strlen(buf + i)) + 1) out.insert(buf + i);
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("macOS: a print saved to a FAT32 or exFAT drive has no ._ file beside it", "[jobs]") {
+    // The printer would list "._print.goo" as a print of its own.
+    const bool fat32 = GENERATE(true, false);
+    const std::string format = fat32 ? "MS-DOS FAT32" : "ExFAT";
+    DiskImage disk(fat32 ? "drive_fat32" : "drive_exfat", format, fat32 ? "40m" : "4m");
+    if (!disk.mounted) SKIP("hdiutil could not make and mount a " << format << " disk image");
+    const auto dir = disk.mount / "prints";  // macOS may add folders of its own at the top
+    std::filesystem::create_directories(dir);
+    const std::string to = (dir / "print.goo").string(), part = partPath(to);
+
+    // Another print with a "._" file (an older save's, or Finder's): not this save's to touch.
+    const std::string other = (dir / "other.goo").string();
+    put(other, "other");
+    REQUIRE(tag(other));
+    if (!std::filesystem::exists(dir / "._other.goo")) SKIP("this macOS keeps attributes on " << format << " itself");
+    auto with = [](std::set<std::string> s) {
+        s.insert("._other.goo");
+        s.insert("other.goo");
+        return s;
+    };
+
+    {  // a new file
+        OutFile f(to, OutFile::Mode::Atomic);
+        REQUIRE(tag(f.writePath()));  // as macOS does when it is made
+        CHECK(std::filesystem::exists(dir / "._print.goo.part"));
+        f.write("first", 5);
+        f.commit();
+    }
+    CHECK(got(to) == "first");
+    CHECK(attributes(to).empty());
+    CHECK(names(dir) == with({"print.goo"}));
+
+    // Over an older one with a "._" file, as the Print step saves: staged,
+    // read back, then put in place.
+    REQUIRE(tag(to));
+    {
+        OutFile f(to, OutFile::Mode::Staged);
+        REQUIRE(tag(f.writePath()));
+        f.write("second", 6);
+        f.commit();
+    }
+    CHECK(names(dir) == with({"._print.goo", "print.goo", "print.goo.part"}));  // the old one keeps its own
+    replaceFile(part, to);
+    CHECK(got(to) == "second");
+    CHECK(names(dir) == with({"print.goo"}));
+
+    // A file made some other way: its "._" file comes along, then goes.
+    put(part, "third");
+    REQUIRE(tag(part));
+    replaceFile(part, to);
+    CHECK(got(to) == "third");
+    CHECK(attributes(to).empty());
+    CHECK(names(dir) == with({"print.goo"}));
+
+    // Where renaming over the old file is refused: it goes aside, then away, with its "._" file.
+    REQUIRE(tag(to));
+    put(part, "fourth");
+    REQUIRE(tag(part));
+    Renames r;
+    r.refuse = [](const std::string&, const std::string& t) { return std::filesystem::exists(t); };
+    replaceFile(part, to, r.fn());
+    CHECK(got(to) == "fourth");
+    CHECK(names(dir) == with({"print.goo"}));
+
+    // A file that can't be replaced is kept as it was, attributes and all.
+    REQUIRE(tag(to));
+    put(part, "fifth");
+    Renames refused;
+    refused.refuse = [](const std::string&, const std::string&) { return true; };
+    CHECK_THROWS(replaceFile(part, to, refused.fn()));
+    CHECK(got(to) == "fourth");
+    CHECK(attributes(to).count("org.fruitslicer.test") == 1);
+    CHECK(names(dir) == with({"._print.goo", "print.goo"}));
+
+    // Written in place (pictures, STL files).
+    const std::string png = (dir / "picture.png").string();
+    {
+        OutFile f(png);
+        REQUIRE(tag(png));
+        f.write("png", 3);
+        f.commit();
+    }
+    CHECK(names(dir) == with({"._print.goo", "print.goo", "picture.png"}));
+
+    CHECK(got(other) == "other");
+    CHECK(attributes(other).count("org.fruitslicer.test") == 1);
+}
+#endif
 
 TEST_CASE("PNG files written from many threads at once are all valid", "[jobs]") {
     std::vector<uint8_t> px(32 * 16, 128);

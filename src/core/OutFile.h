@@ -33,7 +33,8 @@ public:
     void write(const void* data, size_t bytes);
     void seek(std::int64_t offset);  // absolute position (64-bit: Windows' long is 32)
     // Flushes, forces the data onto the device (fsync; F_FULLFSYNC on macOS; _commit on Windows)
-    // and closes. For atomic files, then puts the file in place of `path` (replaceFile).
+    // and closes, with no "._" file left beside it (dropAppleDouble). For atomic files, then
+    // puts the file in place of `path` (replaceFile).
     void commit(bool sync_to_device = false);
 
     const std::string& path() const { return path_; }
@@ -63,7 +64,8 @@ std::string partPath(const std::string& path);
 // the old file is moved aside, the new one takes its name, and the old one
 // is deleted, or put back if the new one could not take its name. If even
 // that fails, both files are kept and the message says under which names.
-// A folder at `to` is never replaced.
+// A folder at `to` is never replaced. Once the new file is in place, a "._"
+// file that came along with it goes (dropAppleDouble).
 void replaceFile(const std::string& from, const std::string& to);
 
 // One rename of `from` to `to`, replacing a file at `to` where the system
@@ -76,5 +78,18 @@ std::error_code renameFile(const std::string& from, const std::string& to);
 // system that refuses some of them).
 using RenameFn = std::function<std::error_code(const std::string& from, const std::string& to)>;
 void replaceFile(const std::string& from, const std::string& to, const RenameFn& rename);
+
+// On a drive whose file system can't hold a file's extended attributes
+// (FAT32 and exFAT, as on USB sticks), macOS keeps them in a hidden file
+// beside it, "._<name>", and it gives every file an app writes one (the
+// com.apple.provenance attribute, which can't be removed). A printer lists
+// "._print.goo" as a print of its own, one that won't print. This deletes
+// the one beside `path`, if there is one, which takes the attributes with
+// it. OutFile does so once a file is written and closed, and replaceFile
+// once a file is in its place. Opening the file for writing again would
+// bring it back; reading it doesn't. Where the file system keeps attributes
+// itself, and on other systems, a "._<name>" file is a file like any other,
+// and this leaves it alone.
+void dropAppleDouble(const std::string& path) noexcept;
 
 }  // namespace fruit

@@ -22,6 +22,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#if defined(__APPLE__)
+#include <sys/attr.h>
+#include <sys/mount.h>
+#endif
 
 namespace fruit {
 
@@ -57,6 +61,27 @@ std::string asideName(const std::string& to) {
     for (int i = 2; present(s); ++i) s = to + ".old" + std::to_string(i);
     return s;
 }
+
+#if defined(__APPLE__)
+// Whether the file system holding `path` has no room for extended
+// attributes of its own (FAT32, exFAT), so that macOS keeps them in
+// "._<name>" files. No, when it can't tell.
+bool attributesAside(const std::string& path) {
+    struct statfs fs_info {};
+    if (statfs(path.c_str(), &fs_info) != 0) return false;
+    attrlist want{};
+    want.bitmapcount = ATTR_BIT_MAP_COUNT;
+    want.volattr = ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES;
+    struct {
+        u_int32_t length;
+        vol_capabilities_attr_t caps;
+    } __attribute__((aligned(4), packed)) got{};
+    if (getattrlist(fs_info.f_mntonname, &want, &got, sizeof got, 0) != 0) return false;
+    const u_int32_t native = VOL_CAP_INT_EXTENDED_ATTR;
+    return (got.caps.valid[VOL_CAPABILITIES_INTERFACES] & native) != 0 &&
+           (got.caps.capabilities[VOL_CAPABILITIES_INTERFACES] & native) == 0;
+}
+#endif
 
 #if defined(_WIN32)
 std::wstring wide(const std::string& s) {
@@ -133,6 +158,7 @@ void OutFile::commit(bool sync_to_device) {
         fs::remove(write_path_, ec);
         throw std::system_error(errnoCode(e), "cannot write " + path_);
     }
+    dropAppleDouble(write_path_);  // so no "._" file goes with it (macOS, on a FAT32 or exFAT drive)
     if (mode_ == Mode::Atomic) replaceFile(write_path_, path_);
 }
 
@@ -163,7 +189,27 @@ std::error_code renameFile(const std::string& from, const std::string& to) {
 
 void replaceFile(const std::string& from, const std::string& to) { replaceFile(from, to, renameFile); }
 
-void replaceFile(const std::string& from, const std::string& to, const RenameFn& rename) {
+void dropAppleDouble(const std::string& path) noexcept {
+#if defined(__APPLE__)
+    try {
+        const fs::path p(path);
+        const fs::path beside = p.parent_path() / ("._" + p.filename().string());
+        std::error_code ec;
+        if (!fs::is_regular_file(fs::symlink_status(beside, ec))) return;
+        if (!attributesAside(path)) return;  // there, it's a file of its own
+        fs::remove(beside, ec);
+    } catch (...) {
+        // Only an untidy drive, never a failed save.
+    }
+#else
+    (void)path;
+#endif
+}
+
+namespace {
+
+// replaceFile, all but its last step.
+void putInPlace(const std::string& from, const std::string& to, const RenameFn& rename) {
     std::error_code ec;
     if (fs::is_directory(fs::symlink_status(to, ec))) {
         removeQuietly(from);
@@ -200,6 +246,15 @@ void replaceFile(const std::string& from, const std::string& to, const RenameFn&
     const std::error_code last = rename(from, to);
     if (!last) return;
     throw std::runtime_error("cannot save " + to + ": " + reason(last) + "; the new file is kept as " + fileName(from));
+}
+
+}  // namespace
+
+void replaceFile(const std::string& from, const std::string& to, const RenameFn& rename) {
+    putInPlace(from, to, rename);
+    // A "._" file that came along with `from` (macOS, on a FAT32 or exFAT
+    // drive). Not when the old file was kept: its own stays with it.
+    dropAppleDouble(to);
 }
 
 }  // namespace fruit

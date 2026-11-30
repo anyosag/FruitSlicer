@@ -185,7 +185,9 @@ layer's checksum, no grey pixels, and the decoded volume against what was
 written. If the drive already has a file of that name, it asks before
 replacing it. The new file is written and read back beside the old one,
 which goes only once the new one has read back good, so a save that fails
-or is cancelled leaves the old file as it was. The drive can be ejected
+or is cancelled leaves the old file as it was. On a Mac, no hidden `._`
+file is left beside it (macOS makes one for every file written to a FAT32
+or exFAT drive, and the printer would list it as a print). The drive can be ejected
 from the app, and **Export STL** writes
 the model with its supports for another slicer. Until the image-orientation
 check has confirmed it, the app asks once per launch before saving, because
