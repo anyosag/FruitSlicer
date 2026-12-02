@@ -35,6 +35,7 @@
 #include "mesh/AabbTree.h"
 #include "geometry/Polygon.h"
 #include "mesh/TriangleMesh.h"
+#include "support/CosmeticField.h"
 #include "support/Raft.h"
 #include "support/SupportGeometry.h"
 #include "support/SupportPoint.h"
@@ -71,6 +72,10 @@ struct TreeConfig {
     // support enters (by half `clearance`, so heads from either side of a
     // slot stay that far apart). Null: none.
     std::shared_ptr<const DetailMap> details;
+    // No-tip zones (printer coordinates), all the job's. A tip's contact never moves into one (a tip planned inside
+    // one, as a hand tip is, stays), and a support that stands on the model keeps its foot out of those with
+    // `supports_too` where any other spot will do; else it stands in one and says so ("support_in_zone"). Null: none.
+    std::shared_ptr<const std::vector<CosmeticSpec::Exclusion>> zones;
     // The gap a foot that stands on the plate itself keeps to the model. Wider
     // than `clearance`, because the first layers are cured much longer and
     // come out wider than drawn: a foot nearer than this may print joined to

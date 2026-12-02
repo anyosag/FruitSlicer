@@ -277,7 +277,18 @@ struct TipEdit {
     double diameter = 0.4;  // the tip's size after the edit
     double radius = 0;      // Delete, Move, Zone: the planner's tips are kept this far from `at`
     int part = 0;           // the part it is on (an id): `at`, `to` and `normal` are in its coordinates
+    // Zone only. `normal`: the way the face it was drawn on faces; unless `through`, it holds what faces that way
+    // within its radius, not the other side of a thin wall. A zone with no normal (older jobs) is a ball.
+    bool through = false;      // all it reaches within its radius, on any face
+    bool supports_too = true;  // no support stands on the model inside it either
     bool operator==(const TipEdit&) const = default;
+};
+// A zone you let stand though it leaves spots with no tip ("Place it anyway"), found again by its part and centre
+// (the part's own coordinates, as TipEdit::at is).
+struct AcceptedZone {
+    int part = 0;
+    fruit::Vec3 at;
+    bool operator==(const AcceptedZone&) const = default;
 };
 // mm, radius, where a deleted or moved tip was: just under the planner's 1 mm
 // sample spacing, so a neighbouring tip stays and a new plan's tip is at least
@@ -309,6 +320,15 @@ struct SupportProblem {
     // Suction cups and resin traps: each one's warning, so one you accept
     // on the Hollow screen moves to "Hollows you accepted" (problemsNow).
     std::vector<fruit::Warning> hollows;
+    // A problem a no-tip zone causes ("zone_bare", "support_in_zone", "island_in_zone"): which one, by name and as
+    // its edit (an index into SupportResult::edits, -1 for a hole's mouth), and where it is (the part's id and the
+    // zone's centre in its own coordinates, to find it again). `fit_mm`: across, the size at which it leaves no
+    // spot bare (0: not known). `accepted`: you placed it anyway.
+    std::string zone;
+    int zone_edit = -1, zone_part = -1;
+    fruit::Vec3 zone_at;
+    double fit_mm = 0;
+    bool accepted = false;
 };
 
 // The tip planner's part: its own tips and what it warned about. Given hand
@@ -483,6 +503,7 @@ struct RebuildCache {
         bool made = false;
         int version = 0;  // which tree it is (RebuildCache::made when it was made)
         std::vector<fruit::SupportPoint> from, built;
+        std::vector<fruit::CosmeticSpec::Exclusion> zones;  // the no-tip zones it was built with
         double raft_thickness = 0;
         fruit::SupportTree tree;
         SupportChoices with;                          // the part's settings for what follows
@@ -493,6 +514,7 @@ struct RebuildCache {
         double mesh_mm3 = 0;                          // what that mesh's layers hold, mm³
         bool checked = false;                         // the two below
         fruit::DropCheck drops;                       // what the tips no support reached leave unheld
+        fruit::DropCheck zone_drops;                  // and what the tips a zone took away leave unheld
         std::size_t short_from_raft = 0;              // layers short of hold from the raft
     };
     std::map<int, Tree> trees;
@@ -561,8 +583,40 @@ double peakWeaker(const fruit::SupportConfig& planner);
 // of your tips is added; a deleted, moved, resized or pinned tip of the
 // planner's is taken away, and so is any of its tips inside a zone. Your own
 // tips are never taken away by another edit.
+// A planner's tip that an edit took away because it lay inside the edit's zone (a deleted or moved tip's, or a
+// zone's): `edit` is its place in the edits given. What those tips held may be left with no tip.
+struct RemovedTip {
+    fruit::SupportPoint tip;
+    std::size_t edit = 0;
+};
 std::vector<fruit::SupportPoint> applyEdits(std::vector<fruit::SupportPoint> planned, const std::vector<TipEdit>& edits,
-                                            const PartFrames& frames);
+                                            const PartFrames& frames, std::vector<RemovedTip>* removed = nullptr);
+
+// A no-tip zone as the planner and the tree see it (printer coordinates), and where it came from.
+struct JobZone {
+    fruit::CosmeticSpec::Exclusion z;
+    enum class From { Zone, Deleted, Moved, Hole } from = From::Zone;
+    int edit = -1;    // the edit that made it (an index into the edits given), -1 for a drain hole's mouth
+    int part = -1;    // its part (an id)
+    int number = 0;   // a drawn Zone: 1 for the first drawn
+    // "Zone 2", "Where you deleted a tip", "Where you moved a tip from", "A drain hole's mouth".
+    std::string name() const;
+};
+// Every zone of `edits` (those on `part` only, with -1 all parts') and, with a hollow plan, the mouths of its holes
+// that reach a cavity, in the order the planner is given them. A zone with a normal is on that face; the
+// Delete and Move zones, and hole mouths, are balls.
+std::vector<JobZone> zonesFor(const Document& doc, const std::vector<TipEdit>& edits,
+                              const std::shared_ptr<const HollowPlan>& hollow, int part = -1);
+// How many of the tips shown a zone would take away, as it would be drawn at `at` (printer coordinates) facing
+// `normal`, `across` mm wide, `through` the part or not: how many are tips a part starts on (a zone there leaves
+// it floating), how many are tips a hand edit made (they stay), and the nearest the middle of it is to a tip left.
+struct ZoneEffect {
+    std::size_t takes = 0, islands = 0, kept_yours = 0;
+    double middle_to_tip = 0;  // mm from the zone's centre to the nearest tip it leaves; 0 with none left
+    double fit_across = 0;     // mm: the size at which the centre is within the tips' reach (0: any)
+};
+ZoneEffect zoneEffect(const std::vector<fruit::SupportPoint>& shown, const fruit::Vec3& at, const fruit::Vec3& normal,
+                      double across, bool through, double reach);
 // Whether tips planned around `plan_edits` still suit `edits`: every edit the
 // planner worked around is still there. If one was undone or changed, the
 // planner's tips have a hole or a zone that is no longer wanted, so the tips
@@ -635,5 +689,8 @@ std::string tipNumbers(const fruit::SupportPoint& p, const fruit::SupportConfig&
 // suction cup's card with its numbers.
 std::vector<SupportProblem> problemsNow(const Document& doc, const SupportResult& r);
 std::size_t countOf(const std::vector<SupportProblem>& problems, SupportProblem::Level l);
+// The Checks line for the job's no-tip zones ("No-tip zones kept"), from the problems as they stand now (a zone
+// placed anyway does not fail it); none when there are no zones.
+std::optional<SupportCheck> zonesCheck(const Document& doc, const SupportResult& r);
 
 }  // namespace gui

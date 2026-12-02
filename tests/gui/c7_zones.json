@@ -1,0 +1,22 @@
+{
+  "size": [1440, 900],
+  "scale": 1,
+  "steps": [
+    {"open": "@demo"}, {"wait": "jobs"}, {"health": "place"},
+    {"step": "supports"}, {"supports": "generate"}, {"wait": "jobs"},
+    {"view": "below"}, {"shot": "c7_supports_no_zones"},
+    {"zone": {"across": 3}},
+    {"edit_tips": true}, {"tip_tool": "zone"},
+    {"tip_zone_near": [10, 1, 1]}, {"wait": "jobs"},
+    {"tip_zone_near": [30, 0, 0]}, {"wait": "jobs"},
+    {"zone": {"across": 6, "through": true}},
+    {"tip_zone_near": [50, 0, 0]}, {"wait": "jobs"},
+    {"zone_pick": 0}, {"shot": "c7_drawing"},
+    {"edit_tips": false}, {"shot": "c7_zones_shown"},
+    {"zones_shown": false}, {"shot": "c7_zones_hidden"},
+    {"zones_shown": true},
+    {"edit_tips": true}, {"zone": {"across": 12, "through": false}},
+    {"tip_zone_near": [20, 0, 0]}, {"wait": "jobs"}, {"edit_tips": false}, {"shot": "c7_bare_spots"},
+    {"scroll_panel": "end"}, {"shot": "c7_zones_section"}
+  ]
+}

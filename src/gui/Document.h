@@ -58,6 +58,7 @@ struct SupportState {
     std::map<int, PartChoices> own;             // each part's own values, by part id
     std::vector<std::vector<int>> shared;       // parts that share a raft by choice (ids)
     std::vector<TipEdit> edits;                 // made by hand, in model coordinates
+    std::vector<AcceptedZone> accepted_zones;   // zones let stand though they leave spots with no tip
     std::shared_ptr<const SupportResult> result;
     int result_revision = -1;           // what it was made for: the parts as they were,
     std::int64_t result_settings = -1;  // and Document::supportSettings()
@@ -145,6 +146,7 @@ struct JobStamp {
     std::vector<std::vector<int>> shared;
     JobLift job;
     std::vector<TipEdit> edits;
+    std::vector<AcceptedZone> accepted_zones;
     bool hollow_applied = false;  // the Hollow screen
     HollowChoices hollow;
     std::vector<fruit::DrainHole> holes, vents;

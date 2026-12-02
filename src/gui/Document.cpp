@@ -485,6 +485,7 @@ JobStamp Document::stamp() const {
     s.shared = supports.shared;
     s.job = base_;
     s.edits = supports.edits;
+    s.accepted_zones = supports.accepted_zones;
     s.hollow_applied = hollow.applied;
     s.hollow = hollow.choices;
     s.holes = hollow.manual;

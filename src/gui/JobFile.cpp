@@ -111,7 +111,8 @@ json editsJson(const Document& doc, const std::vector<TipEdit>& edits) {
         const int slot = partSlot(doc, e.part);
         if (slot < 0) continue;
         json x = {{"kind", kEditKinds[static_cast<int>(e.kind)]}, {"at", vec(e.at)}, {"to", vec(e.to)},
-                  {"normal", vec(e.normal)}, {"diameter", e.diameter}, {"radius", e.radius}};
+                  {"normal", vec(e.normal)}, {"diameter", e.diameter}, {"radius", e.radius},
+                  {"through", e.through}, {"supports_too", e.supports_too}};
         if (doc.partCount() > 1) x["part"] = slot;
         a.push_back(std::move(x));
     }
@@ -215,6 +216,9 @@ std::vector<TipEdit> editsFrom(const Document& doc, const json& a) {
         e.normal = vecFrom(j.at("normal"));
         e.diameter = j.value("diameter", 0.4);
         e.radius = j.value("radius", 0.0);
+        // A zone saved before these: no support was kept out of it, and its normal (none) made it a ball.
+        e.through = j.value("through", false);
+        e.supports_too = j.value("supports_too", false);
         e.part = partFrom(doc, j);
         if (e.part < 0) throw std::runtime_error("the job has a tip edit on a part it doesn't have");
         out.push_back(e);
@@ -409,6 +413,17 @@ void saveJob(const std::string& path, const Document& doc) {
     }
     // Tips only for supports made for the job as it is now.
     sup["edits"] = editsJson(doc, doc.supports.edits);
+    if (!doc.supports.accepted_zones.empty()) {
+        json az = json::array();
+        for (const AcceptedZone& a : doc.supports.accepted_zones) {
+            const int slot = partSlot(doc, a.part);
+            if (slot < 0) continue;
+            json x = {{"at", vec(a.at)}};
+            if (doc.partCount() > 1) x["part"] = slot;
+            az.push_back(std::move(x));
+        }
+        sup["accepted_zones"] = std::move(az);
+    }
     if (doc.supports.fresh(doc.revision(), doc.supportSettings())) {
         const SupportResult& r = *doc.supports.result;
         if (doc.partCount() == 1) {  // as before, so older FruitSlicers open it
@@ -636,6 +651,11 @@ OpenedJob openJob(const std::string& path, const fruit::PrinterProfile& printer,
         convertOldQuick(c, q.value("hold", 3), q.value("amount", 3), q.value("sturdy", kSturdyDefault));
     }
     doc->supports.edits = editsFrom(*doc, sj.value("edits", json::array()));
+    if (sj.contains("accepted_zones") && sj["accepted_zones"].is_array())
+        for (const json& x : sj["accepted_zones"]) {
+            const int part = partFrom(*doc, x);
+            if (part >= 0 && x.contains("at")) doc->supports.accepted_zones.push_back({part, vecFrom(x["at"])});
+        }
     if (doc->partCount() > 1) {
         SupportState& st = doc->supports;
         if (sj.contains("own") && sj["own"].is_array())

@@ -162,7 +162,16 @@ the model's own coordinates and is saved with the job. An edit applies on top
 of the planner's tips straight away; when the tips are planned again
 (regenerating, or after turning the model) the planner works around your
 tips and keeps its own out of the zones, including the 1.8 mm one a deleted
-tip leaves. **Advanced settings**
+tip leaves. A zone you draw (Z, or **Draw a zone** under **No-tip zones** on
+the Supports panel) lies on the face you click, or reaches through the part;
+no support stands on the model inside it either (switchable). The zones show
+on the model on every view but Risk (the Zones toggle) and are listed on the
+panel, where each is found or deleted. What a zone would take is shown before
+you place it; what it leaves with no tip in reach, a part it leaves starting in
+mid-air, and a support that had to stand in one are Checks cards naming the
+zone with **Show where**, with the way out: plan the tips around it, make it
+smaller, keep a tip of yours there, or place it anyway (then only a review).
+**Advanced settings**
 lists every value the tip planner and the tree builder use (29 rows, from
 tip sizes and how much a tip holds to braces and the raft) with where each
 comes from: built in, borrowed from PrusaSlicer until you calibrate, or an

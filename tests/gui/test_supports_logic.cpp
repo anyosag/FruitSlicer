@@ -823,3 +823,217 @@ TEST_CASE("Supports: a tip built smaller than planned, or a little way off, show
     moved.built_moved = 0.5;
     CHECK_THAT(tipWhy(moved), ContainsSubstring("0.5 mm from here"));
 }
+
+// ---- No-tip zones: the face they lie on, what they leave bare, how they are named ----
+
+namespace {
+
+std::shared_ptr<Document> docOfMesh(const fruit::TriangleMesh& m, const char* name) {
+    const auto path = testfiles::temp() / (std::string("supports_zone_") + name + ".stl");
+    fruit::writeStl(path.string(), m);
+    auto doc = loadDocument(path.string(), fruit::PrinterProfile::saturn4Ultra16k(), fruit::JobControl::none());
+    std::filesystem::remove(path);
+    return doc;
+}
+
+// A 1 mm plate on four legs: its underside is held by tips, and no wall is near them.
+fruit::TriangleMesh table() {
+    fruit::TriangleMesh m = fruit::makeBox({0, 0, 6}, {20, 20, 7});
+    for (double x : {0.0, 18.0})
+        for (double y : {0.0, 18.0}) m.append(fruit::makeBox({x, y, 0}, {x + 2, y + 2, 6}));
+    return m;
+}
+
+// A zone on the face at `at` (printer coordinates) facing `n`, on the job's one part.
+TipEdit zoneOn(const Document& d, const fruit::Vec3& at, const fruit::Vec3& n, double across, bool through = false) {
+    TipEdit z;
+    z.kind = TipEdit::Kind::Zone;
+    z.part = d.part().id();
+    const fruit::Transform inv = d.part().transform().inverse();
+    z.at = inv.apply(at);
+    z.normal = fruit::normalized(inv.applyLinear(n));
+    z.radius = across / 2;
+    z.through = through;
+    return z;
+}
+
+// The supports as made with `plain`'s tips and these edits on top (nothing planned again).
+SupportResult onTop(const Document& d, const SupportResult& plain, const std::vector<TipEdit>& e) {
+    return finishWithEdits(d, SupportChoices{}, SupportPlan{plain.planned, plain.plan_warnings, plain.plan_edits, plain.hollow},
+                           e, fruit::JobControl::none());
+}
+
+const SupportProblem* problemOf(const std::vector<SupportProblem>& ps, const char* code) {
+    for (const SupportProblem& p : ps)
+        if (p.code == code) return &p;
+    return nullptr;
+}
+
+}  // namespace
+
+TEST_CASE("Tip edits: a zone drawn on a face takes that face's tips, a zone through the part takes the other side's too",
+          "[gui][supports]") {
+    const fruit::Transform t = fruit::Transform::translation({0, 0, 0});
+    std::vector<fruit::SupportPoint> planned(2);
+    planned[0].pos = {0, 0, 1};  // the underside of a 1 mm plate
+    planned[0].normal = {0, 0, -1};
+    planned[1].pos = {1, 0, 0};  // another tip on it
+    planned[1].normal = {0, 0, -1};
+    TipEdit z;
+    z.kind = TipEdit::Kind::Zone;
+    z.at = {0, 0, 2};  // on the top face, 1 mm above
+    z.normal = {0, 0, 1};
+    z.radius = 2.0;
+    // On the top face: the underside is not in it.
+    CHECK(applyEdits(planned, {z}, t).size() == 2);
+    // Through the part: the one within 2 mm is.
+    z.through = true;
+    std::vector<RemovedTip> removed;
+    const auto left = applyEdits(planned, {z}, t, &removed);
+    REQUIRE(left.size() == 1);
+    CHECK(left[0].pos.x == Approx(1));
+    REQUIRE(removed.size() == 1);
+    CHECK(removed[0].edit == 0);
+    CHECK(removed[0].tip.pos.z == Approx(1));
+    // A zone from an older job has no face: a ball, as before.
+    z.through = false;
+    z.normal = {0, 0, 0};
+    CHECK(applyEdits(planned, {z}, t).size() == 1);
+    // A deleted tip is recorded as taken away, a resized one is not (it is put back as yours).
+    std::vector<RemovedTip> r2;
+    TipEdit del{TipEdit::Kind::Delete, {1, 0, 0}, {}, {0, 0, -1}, 0.4, kDeletedZone};
+    TipEdit size{TipEdit::Kind::Resize, {0, 0, 1}, {}, {0, 0, -1}, 0.6, 0};
+    applyEdits(planned, {size, del}, t, &r2);
+    REQUIRE(r2.size() == 1);
+    CHECK(r2[0].edit == 1);
+}
+
+TEST_CASE("Tip edits: what a zone would take, and the size at which the middle is still held", "[gui][supports]") {
+    std::vector<fruit::SupportPoint> shown;
+    for (double x : {-6.0, -3.0, 0.0, 3.0, 6.0}) {
+        fruit::SupportPoint p;
+        p.pos = {x, 0, 5};
+        p.normal = {0, 0, -1};
+        shown.push_back(p);
+    }
+    shown[4].category = fruit::PointCategory::Manual;  // yours stays
+    shown[2].category = fruit::PointCategory::Island;
+    const ZoneEffect fx = zoneEffect(shown, {0, 0, 5}, {0, 0, -1}, 8.0, false, 3.2);
+    CHECK(fx.takes == 3);  // the two within 4 mm and the one in the middle
+    CHECK(fx.islands == 1);
+    CHECK(fx.kept_yours == 0);
+    CHECK(fx.middle_to_tip == Approx(6.0));  // the nearest left is 6 mm off
+    CHECK(fx.fit_across > 0);                // and smaller, the middle is within reach
+    CHECK(fx.fit_across < 8.0);
+    const ZoneEffect small = zoneEffect(shown, {0, 0, 5}, {0, 0, -1}, 2.0, false, 3.2);
+    CHECK(small.takes == 1);
+    CHECK(small.fit_across == 0);  // nothing to shrink to: the middle is within reach already
+}
+
+TEST_CASE("Zones: a zone over the tip a small part starts on says so, naming the zone", "[gui][supports][slow]") {
+    fruit::TriangleMesh m = fruit::makeBox({0, 0, 0}, {20, 20, 2});
+    m.append(fruit::makeCylinder({10, 10, 9}, 1.2, 3.0, 32));  // 2.4 mm across, in mid-air
+    const auto doc = docOfMesh(m, "island");
+    const auto none = fruit::JobControl::none();
+    const SupportResult plain = generate(*doc, SupportChoices{}, {}, none);
+    fruit::Vec3 low{0, 0, 1e9};
+    const fruit::BBox3 bb = doc->placed().bbox();
+    for (const auto& v : doc->placed().vertices)
+        if (v.z > bb.min.z + 4 && v.z < low.z) low = v;
+    const fruit::Vec3 mid{0, 0, low.z};
+    REQUIRE(plain.validation.floating.empty());
+    const TipEdit z = zoneOn(*doc, mid, {0, 0, -1}, 3.0);
+    for (const SupportResult& r : {onTop(*doc, plain, {z}), generate(*doc, SupportChoices{}, {}, none, {z})}) {
+        CHECK(r.validation.floating.size() == 1);
+        const std::vector<SupportProblem> ps = problemsNow(*doc, r);
+        const SupportProblem* p = problemOf(ps, "island_in_zone");
+        REQUIRE(p != nullptr);
+        CHECK(p->level == SupportProblem::Level::Blocks);
+        CHECK(p->zone == "Zone 1");
+        CHECK(p->has_where);
+        CHECK(p->zone_edit == 0);
+        // The mid-air card is not there as well: this one says why.
+        CHECK(problemOf(ps, "floating") == nullptr);
+        const std::optional<SupportCheck> c = zonesCheck(*doc, r);
+        REQUIRE(c.has_value());
+        CHECK_FALSE(c->ok);
+    }
+}
+
+TEST_CASE("Zones: drawing a zone on the supports as they are lists the spots it leaves with no tip", "[gui][supports][slow]") {
+    const auto doc = docOfMesh(table(), "table");
+    const auto none = fruit::JobControl::none();
+    const SupportResult plain = generate(*doc, SupportChoices{}, {}, none);
+    CHECK(problemOf(plain.problems, "zone_bare") == nullptr);
+    CHECK_FALSE(zonesCheck(*doc, plain).has_value());  // no zones, no line
+    const fruit::BBox3 bb = doc->placed().bbox();
+    const fruit::Vec3 under{bb.center().x, bb.center().y, bb.min.z + 6};
+    const TipEdit z = zoneOn(*doc, under, {0, 0, -1}, 10.0);
+    const SupportResult r = onTop(*doc, plain, {z});
+    const SupportProblem* p = problemOf(r.problems, "zone_bare");
+    REQUIRE(p != nullptr);
+    CHECK(p->level == SupportProblem::Level::Blocks);
+    CHECK(p->zone == "Zone 1");
+    CHECK(p->has_where);
+    CHECK(p->count > 0);
+    CHECK(p->zone_edit == 0);
+    CHECK(p->zone_part == doc->part().id());
+    CHECK(dist(p->zone_at, z.at) < 1e-9);
+    CHECK(p->fit_mm > 0);
+    CHECK(p->fit_mm < 10.0);
+    CHECK(r.count(SupportProblem::Level::Blocks) >= 1);
+    CHECK_FALSE(zonesCheck(*doc, r)->ok);
+    // Placed anyway: still listed, to review, and the line stops failing.
+    doc->supports.edits = {z};
+    doc->supports.accepted_zones.push_back({z.part, z.at});
+    const std::vector<SupportProblem> now = problemsNow(*doc, r);
+    const SupportProblem* q = problemOf(now, "zone_bare");
+    REQUIRE(q != nullptr);
+    CHECK(q->accepted);
+    CHECK(q->level == SupportProblem::Level::Review);
+    CHECK(zonesCheck(*doc, r)->ok);
+    // Planned around the zone from the start, the planner's own warning is that zone's card, with a place.
+    const SupportResult again = generate(*doc, SupportChoices{}, {}, none, {z});
+    const SupportProblem* a = problemOf(again.problems, "zone_bare");
+    REQUIRE(a != nullptr);
+    CHECK(a->zone == "Zone 1");
+    CHECK(a->has_where);
+    CHECK(problemOf(again.problems, "uncovered") == nullptr);
+}
+
+TEST_CASE("Zones: a support that stands on the model keeps off a zone that keeps supports off", "[gui][supports][slow]") {
+    const auto doc = sidewaysCap();
+    const auto none = fruit::JobControl::none();
+    const SupportResult plain = generate(*doc, SupportChoices{}, {}, none);
+    std::vector<fruit::Vec3> anchors;
+    for (const auto& P : plain.tree.pillars)
+        if (P.on_model) anchors.push_back(P.anchor_contact);
+    REQUIRE(anchors.size() >= 3);
+    std::vector<TipEdit> zones;
+    for (std::size_t i = 0; i < 3; ++i) zones.push_back(zoneOn(*doc, anchors[i], {0, 0, 1}, 5.0));
+    const SupportResult r = generate(*doc, SupportChoices{}, {}, none, zones);
+    const std::vector<JobZone> jz = zonesFor(*doc, zones, nullptr, -1);
+    REQUIRE(jz.size() == 3);
+    std::size_t standing = 0;
+    for (const auto& P : r.tree.pillars) {
+        if (!P.on_model) continue;
+        ++standing;
+        for (const JobZone& z : jz) CHECK_FALSE(fruit::inZone(z.z, P.anchor_contact, P.anchor_normal));
+    }
+    CHECK(standing > 0);
+    CHECK(problemOf(r.problems, "support_in_zone") == nullptr);
+}
+
+TEST_CASE("Tip edits: whether supports stay out of a zone does not plan the tips again, its size and reach do",
+          "[gui][supports]") {
+    TipEdit z{TipEdit::Kind::Zone, {1, 2, 3}, {}, {0, 0, -1}, 0.4, 1.5};
+    TipEdit other = z;
+    other.supports_too = !z.supports_too;
+    CHECK(planStillFits({z}, {other}));  // the tree's, not the tips'
+    other = z;
+    other.radius = 2.0;
+    CHECK_FALSE(planStillFits({z}, {other}));
+    other = z;
+    other.through = true;
+    CHECK_FALSE(planStillFits({z}, {other}));
+}

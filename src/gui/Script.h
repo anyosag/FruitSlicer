@@ -77,6 +77,8 @@
 //     (these printer steps, and save_target "wifi", fail in a copy built without Wi-Fi sending)
 //   {"edit_tips": bool} {"tip_tool": "select" | "add" | "zone"} {"tip_select": i} {"tip_delete": i}
 //   {"tip_resize": [i, mm]} {"tip_pin": i} {"tip_undo": i | -1 | "all"}
+//   {"zone": {"across": mm, "through": bool, "supports_too": bool}} the Zone tool's controls (new zones take them)
+//   {"zones_shown": bool} the Supports view's Zones toggle {"zone_pick": n} the nth edit (0-based) is the picked zone
 //   {"tip_delete_over": mm} Delete on every tip higher than that above the plate, one after the other (waits for each)
 //   {"tip_add_near" | "tip_zone_near" | "tip_move_near": [i, dx, dy]} (up from below the plate, near tip i)
 //   {"orientation_piece": path | "@demo"} {"orientation_sample": path | "@stand-in-flip-y" (-flip-x, -as-is)}

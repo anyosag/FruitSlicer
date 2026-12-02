@@ -436,3 +436,122 @@ TEST_CASE("each tip's own load: the limit is the planner's setting, and 0 turns 
     CHECK(strict.stats.relief_rounds > 2);
     CHECK(strict.stats.relief_rounds < static_cast<size_t>(fastConfig().relief_rounds));
 }
+
+// ---- No-tip zones (CosmeticSpec::exclusions) ----
+
+namespace {
+
+// The planner's tips within `r` mm (across the plate) of (x, y).
+size_t tipsAround(const PointGenResult& r, double x, double y, double radius) {
+    size_t n = 0;
+    for (const auto& p : r.points) n += std::hypot(p.pos.x - x, p.pos.y - y) <= radius;
+    return n;
+}
+
+}  // namespace
+
+TEST_CASE("a zone on one face leaves the other side of a thin plate alone, a ball does not", "[points][cosmetic]") {
+    // A 1 mm plate: its top face is 1 mm above the underside the tips touch.
+    const TriangleMesh m = placed(makeBox({0, 0, 0}, {30, 10, 1}));
+    const SupportConfig cfg = fastConfig();
+    const Vec3 top{0, 0, m.bbox().max.z};
+    const PointGenResult plain = generateSupportPoints(m, cfg);
+    REQUIRE(tipsAround(plain, 0, 0, 4.0) > 0);
+    CosmeticSpec face, ball;
+    face.exclusions.push_back({top, 6.0, {0, 0, 1}, false});  // drawn on the top face
+    ball.exclusions.push_back({top, 6.0});
+    PointGenOptions on_face, on_ball;
+    on_face.cosmetic = &face;
+    on_ball.cosmetic = &ball;
+    // The underside is within the ball (1 mm below its centre) but not on the face the zone lies on.
+    CHECK(tipsAround(generateSupportPoints(m, cfg, on_face), 0, 0, 4.0) == tipsAround(plain, 0, 0, 4.0));
+    CHECK(tipsAround(generateSupportPoints(m, cfg, on_ball), 0, 0, 4.0) == 0);
+}
+
+TEST_CASE("a zone covers what faces its way within its radius and its plane", "[points][cosmetic]") {
+    const CosmeticSpec::Exclusion z{{0, 0, 10}, 3.0, {0, 0, -1}, false};
+    CHECK(inZone(z, {1, 1, 10}, {0, 0, -1}));
+    CHECK_FALSE(inZone(z, {1, 1, 10}, {0, 0, 1}));    // the face on the other side
+    CHECK_FALSE(inZone(z, {1, 1, 10}, {1, 0, 0}));    // a wall
+    CHECK_FALSE(inZone(z, {1, 1, 8.5}, {0, 0, -1}));  // a face 1.5 mm off the zone's plane: a step, a rib
+    CHECK_FALSE(inZone(z, {3, 1, 10}, {0, 0, -1}));   // out of its radius
+    const CosmeticSpec::Exclusion ball{{0, 0, 10}, 3.0};
+    CHECK(inZone(ball, {1, 1, 8.5}, {0, 0, 1}));  // a ball takes any face
+}
+
+TEST_CASE("a one-tip island in a zone gets its tip elsewhere on it, or says no tip can go", "[points][cosmetic]") {
+    TriangleMesh model = makeBox({0, 0, 0}, {20, 20, 2});
+    model.append(makeCylinder({10, 10, 9}, 1.2, 3.0, 32));  // 2.4 mm across, in mid-air
+    const TriangleMesh m = placed(model);
+    const SupportConfig cfg = fastConfig();
+    Vec3 low{0, 0, 1e9};
+    for (const Vec3& v : m.vertices)
+        if (v.z > m.bbox().min.z + 4 && v.z < low.z) low = v;
+    const Vec3 mid{0, 0, low.z};
+    auto islandTips = [&](const PointGenResult& r) {
+        std::vector<Vec3> at;
+        for (const auto& p : r.points)
+            if (p.category == PointCategory::Island && std::hypot(p.pos.x, p.pos.y) < 2.0 && std::abs(p.pos.z - low.z) < 0.5)
+                at.push_back(p.pos);
+        return at;
+    };
+    REQUIRE_FALSE(islandTips(generateSupportPoints(m, cfg)).empty());
+    // A zone over the middle of it: the tip goes to the nearest spot outside.
+    CosmeticSpec some;
+    some.exclusions.push_back({mid, 0.6});
+    PointGenOptions o;
+    o.cosmetic = &some;
+    const PointGenResult moved = generateSupportPoints(m, cfg, o);
+    const std::vector<Vec3> at = islandTips(moved);
+    REQUIRE_FALSE(at.empty());
+    for (const Vec3& p : at) CHECK(distance(p, mid) > 0.6);
+    // A zone over all of it: no tip, and the planner says where and why.
+    CosmeticSpec all;
+    all.exclusions.push_back({mid, 2.0});
+    o.cosmetic = &all;
+    const PointGenResult none = generateSupportPoints(m, cfg, o);
+    CHECK(islandTips(none).empty());
+    const Warning* w = nullptr;
+    for (const Warning& x : none.warnings)
+        if (x.code == "island_in_zone") w = &x;
+    REQUIRE(w != nullptr);
+    CHECK(distance(w->where, mid) < 2.5);
+}
+
+TEST_CASE("spots no tip is left to hold are reported where they are, and by the zone", "[points][cosmetic]") {
+    const TriangleMesh m = placed(makeBox({0, 0, 0}, {20, 20, 1}));
+    const SupportConfig cfg = fastConfig();
+    const Vec3 mid{0, 0, m.bbox().min.z};
+    CosmeticSpec cos;
+    cos.exclusions.push_back({mid, 5.0});  // wider than a tip reaches from its rim
+    PointGenOptions o;
+    o.cosmetic = &cos;
+    const PointGenResult r = generateSupportPoints(m, cfg, o);
+    REQUIRE(r.stats.uncovered > 0);
+    CHECK(r.uncovered_at.size() == r.stats.uncovered);
+    const Warning* w = nullptr;
+    for (const Warning& x : r.warnings)
+        if (x.code == "uncovered") w = &x;
+    REQUIRE(w != nullptr);
+    CHECK(distance(w->where, mid) < 5.0);                    // a place to go to
+    REQUIRE(w->values.count("zone_x") == 1);                  // and the zone that explains it
+    CHECK(w->values.at("zone_r") == Approx(5.0));
+    CHECK(w->values.at("samples") == Approx(static_cast<double>(r.stats.uncovered)));
+}
+
+TEST_CASE("the check of dropped tips says which samples only they held", "[points][cosmetic]") {
+    const TriangleMesh m = placed(makeBox({0, 0, 0}, {20, 20, 1}));
+    const SupportConfig cfg = fastConfig();
+    const PointGenResult plain = generateSupportPoints(m, cfg);
+    std::vector<SupportPoint> built, dropped;
+    for (const auto& p : plain.points) (std::hypot(p.pos.x, p.pos.y) < 5.0 ? dropped : built).push_back(p);
+    REQUIRE_FALSE(dropped.empty());
+    const DropCheck c = checkDroppedTips(m, cfg, built, dropped);
+    REQUIRE(c.samples > 0);
+    CHECK(c.lost.size() == c.samples);
+    for (const DropCheck::Lost& l : c.lost) {
+        CHECK(l.tip >= 0);
+        CHECK(l.tip < static_cast<int>(dropped.size()));
+        CHECK(std::hypot(l.at.x, l.at.y) < 8.0);  // near the tips taken away
+    }
+}

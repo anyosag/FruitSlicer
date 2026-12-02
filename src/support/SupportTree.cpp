@@ -277,7 +277,38 @@ private:
     // the gap to the model all the way down, and the face it lands on is no
     // steeper than max_anchor_slope_deg, so the foot sits on it. `top` is the
     // pillar's top; `foot` and `foot_n` are where it meets the model.
-    bool modelStand(const Vec3& from, double r, Vec3& top, Vec3& foot, Vec3& foot_n) const {
+    //
+    // A foot goes outside every no-tip zone that keeps supports off the model (TreeConfig::zones); only where no
+    // other spot will do does it stand in one (`in_zone` then set).
+    bool modelStand(const Vec3& from, double r, Vec3& top, Vec3& foot, Vec3& foot_n, bool* in_zone = nullptr) const {
+        if (in_zone) *in_zone = false;
+        if (modelStandIn(from, r, top, foot, foot_n, false)) return true;
+        if (!feetZones() || !modelStandIn(from, r, top, foot, foot_n, true)) return false;
+        if (in_zone) *in_zone = true;
+        return true;
+    }
+    // Whether any no-tip zone keeps supports off the model.
+    bool feetZones() const {
+        if (!cfg_.zones) return false;
+        for (const auto& z : *cfg_.zones)
+            if (z.supports_too) return true;
+        return false;
+    }
+    // Whether a foot at `p`, on a face facing `n`, is inside a zone that keeps supports off the model.
+    bool footInZone(const Vec3& p, const Vec3& n) const {
+        if (!cfg_.zones) return false;
+        for (const auto& z : *cfg_.zones)
+            if (z.supports_too && inZone(z, p, n)) return true;
+        return false;
+    }
+    // Whether a tip's contact at `p`, on a face facing `n`, is inside any no-tip zone.
+    bool tipInZone(const Vec3& p, const Vec3& n) const {
+        if (!cfg_.zones) return false;
+        for (const auto& z : *cfg_.zones)
+            if (inZone(z, p, n)) return true;
+        return false;
+    }
+    bool modelStandIn(const Vec3& from, double r, Vec3& top, Vec3& foot, Vec3& foot_n, bool allow_zone) const {
         if (cfg_.max_model_anchor_drop <= 0) return false;
         const double min_up = std::cos(deg2rad(cfg_.max_anchor_slope_deg));
         auto stands = [&](const Vec3& q) {
@@ -288,6 +319,7 @@ private:
             if (q.z - hit->point.z <= 1.0 || from.z - hit->point.z > cfg_.max_model_anchor_drop) return false;
             const Vec3 n = mesh_.faceNormal(hit->face);
             if (n.z < min_up) return false;
+            if (!allow_zone && footInZone(hit->point, n)) return false;
             // The shaft ends a head's length above the model; below that its
             // foot narrows to the contact.
             const Vec3 shaft_end{q.x, q.y, hit->point.z + 1.0 + r};
@@ -388,6 +420,7 @@ private:
         Vec3 route_end;
         double route_room = 0;            // ...and the room for a foot where it lands
         bool stand = false;               // modelStand found a spot
+        bool stand_in_zone = false;       // ...inside a no-tip zone, no other being in reach
         Vec3 stand_top, foot, foot_n;
         // A straight drop with less than wanted_gap of room: a short route
         // to a drop with more (roomierDrop), and the room for a foot there.
@@ -606,6 +639,10 @@ bool Builder::placeStub(const SupportPoint& p, int point) {
     m << "no room for a support head: a " << gap << " mm column from the model just below holds the tip; leaves a "
       << "small mark there";
     warn("anchor_on_model", m.str(), hit->point);
+    if (footInZone(hit->point, mesh_.faceNormal(hit->face)))
+        warn("support_in_zone",
+             "a support stands on the model inside a no-tip zone: a short column from the tip is all that holds it",
+             hit->point);
     return true;
 }
 
@@ -1043,7 +1080,7 @@ Builder::Ahead Builder::workOut(const SupportPoint& p, bool to_the_end) const {
         a.sure = !inDetail({a.h.junction.x, a.h.junction.y, out_.raft_top}, shaft_r);
         if (a.sure || !to_the_end) return a;
     }
-    a.stand = modelStand(a.h.junction, a.h.spec.shaft_diameter / 2, a.stand_top, a.foot, a.foot_n);
+    a.stand = modelStand(a.h.junction, a.h.spec.shaft_diameter / 2, a.stand_top, a.foot, a.foot_n, &a.stand_in_zone);
     a.sure = a.stand;
     return a;
 }
@@ -1118,12 +1155,14 @@ bool Builder::supportTip(const SupportPoint& p, int pi, const char*& why, const 
     // Stand on the model below: straight down, or on the nearest spot a
     // short walk reaches where the shaft clears the model.
     Vec3 stand, foot, foot_n;
+    bool in_zone = false;
     if (ahead) {
         stand = ahead->stand_top;
         foot = ahead->foot;
         foot_n = ahead->foot_n;
+        in_zone = ahead->stand_in_zone;
     }
-    if (ahead ? ahead->stand : modelStand(h.junction, h.spec.shaft_diameter / 2, stand, foot, foot_n)) {
+    if (ahead ? ahead->stand : modelStand(h.junction, h.spec.shaft_diameter / 2, stand, foot, foot_n, &in_zone)) {
         // Where another support already stands on that spot, this tip joins
         // it: two feet on one spot are one foot, and it would carry both
         // tips on a contact made for one.
@@ -1135,6 +1174,11 @@ bool Builder::supportTip(const SupportPoint& p, int pi, const char*& why, const 
         std::ostringstream m;
         m << "support stands on the model (drop " << stand.z - foot.z << " mm); leaves a mark on an upper surface";
         warn("anchor_on_model", m.str(), foot);
+        if (in_zone)
+            warn("support_in_zone",
+                 "a support stands on the model inside a no-tip zone: no spot outside it was within reach, nor a way "
+                 "down to the raft",
+                 foot);
         return true;
     }
     out_.heads.pop_back();
@@ -1177,6 +1221,8 @@ std::vector<Builder::Try> Builder::triesFor(const SupportPoint& p) const {
     const Vec3 n = normalized(p.normal);
     const Vec3 a = normalized(std::abs(n.z) < 0.9 ? cross(n, Vec3{0, 0, 1}) : cross(n, Vec3{1, 0, 0}));
     const Vec3 b = cross(n, a);
+    // A tip planned inside a zone (a hand tip, which wins over it) may move about in it; any other keeps out.
+    const bool planned_in_zone = tipInZone(p.pos, n);
     for (const double r : {0.5, 1.0, 1.5})
         for (int k = 0; k < 8; ++k) {
             const double ang = k * 3.14159265358979323846 / 4;
@@ -1186,6 +1232,7 @@ std::vector<Builder::Try> Builder::triesFor(const SupportPoint& p) const {
             const Vec3 hn = mesh_.faceNormal(static_cast<size_t>(hit->face));
             // The same face, still facing down.
             if (dot(hn, n) < 0.8 || hn.z > -0.2) continue;
+            if (!planned_in_zone && tipInZone(hit->point, hn)) continue;
             // What starts in mid-air is held only by a tip on it: an island's tip moves along its own piece,
             // never across a gap onto another, and stays on the layer where it starts (a face a layer higher,
             // even joined to it, leaves that first layer with nothing under it).

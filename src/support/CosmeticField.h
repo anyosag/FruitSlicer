@@ -18,12 +18,28 @@ struct CosmeticSpec {
     std::vector<BBox3> keep_out_boxes;   // printer coordinates
     std::vector<Vec3> visible_from;      // faces whose normal · v > visible_cos are cosmetic
     double visible_cos = 0.3;
-    struct Exclusion { Vec3 center; double radius; };
+    // A no-tip zone. `normal` zero: a ball (anything within `radius`, on any face). Else it lies on one face: it
+    // holds only what faces the same way (inZone). `supports_too`: no support stands on the model inside it either.
+    // (Last so that {center, radius} still makes a ball.)
+    struct Exclusion {
+        Vec3 center;
+        double radius = 0;
+        Vec3 normal{};
+        bool supports_too = false;
+        bool face() const { return normal.x != 0 || normal.y != 0 || normal.z != 0; }
+    };
     std::vector<Exclusion> exclusions;   // hard: no auto tip inside
 
     // {"keep_out": [{"min":[..], "max":[..]}], "visible_from": [[x,y,z], ...]}
     static CosmeticSpec fromJson(const nlohmann::json& j);
 };
+
+// A face zone holds what faces within this cosine of the way the zone does (the code's own "same face": 37°) and
+// lies within this far (mm) of the zone's plane, so a stepped underside or a rib inside the ball is not in it.
+inline constexpr double kZoneFaceCos = 0.8;
+inline constexpr double kZonePlane = 1.0;
+// Whether `p`, on a face facing `n`, is inside zone `z`: within its radius and, for a face zone, on its face.
+bool inZone(const CosmeticSpec::Exclusion& z, const Vec3& p, const Vec3& n);
 
 // Which sharp edges a query looks at: all, the outside ones (a ridge, the
 // rim of a face; and edges that aren't between two faces), or the inside ones
@@ -67,7 +83,10 @@ struct CostField {
     // The same of an inside corner of the face at `p` (facing `n`): its mark
     // sits in the corner.
     bool inCorner(const Vec3& p, const Vec3& n, double tip_radius) const;
-    bool excluded(const Vec3& p) const;
+    // Whether `p`, on a face facing `n`, is inside a no-tip zone (inZone).
+    bool excluded(const Vec3& p, const Vec3& n) const { return zoneOf(p, n) != nullptr; }
+    // The first zone it is inside, or null.
+    const CosmeticSpec::Exclusion* zoneOf(const Vec3& p, const Vec3& n) const;
     // 1 (corner_factor in an inside corner), plus cosmetic_weight on a face
     // people see (but in a corner), plus edge_weight beside an outside edge.
     // A corner beside an outside edge too (a narrow ledge) is no corner here.

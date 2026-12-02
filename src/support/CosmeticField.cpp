@@ -132,11 +132,18 @@ bool CostField::inCorner(const Vec3& p, const Vec3& n, double tip_radius) const 
     return edges->distance(p, lim + 1e-9, EdgeSide::Inside, &n) <= lim;
 }
 
-bool CostField::excluded(const Vec3& p) const {
-    if (!cosmetic) return false;
+bool inZone(const CosmeticSpec::Exclusion& z, const Vec3& p, const Vec3& n) {
+    if (distance(p, z.center) > z.radius) return false;
+    if (!z.face()) return true;
+    const Vec3 zn = normalized(z.normal);
+    return dot(normalized(n), zn) >= kZoneFaceCos && std::abs(dot(p - z.center, zn)) <= kZonePlane;
+}
+
+const CosmeticSpec::Exclusion* CostField::zoneOf(const Vec3& p, const Vec3& n) const {
+    if (!cosmetic) return nullptr;
     for (const auto& e : cosmetic->exclusions)
-        if (distance(p, e.center) <= e.radius) return true;
-    return false;
+        if (inZone(e, p, n)) return &e;
+    return nullptr;
 }
 
 double CostField::cost(const Vec3& p, const Vec3& n, double tip_radius) const {

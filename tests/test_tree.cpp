@@ -1069,3 +1069,71 @@ TEST_CASE("a column carries no more tips than a trunk may", "[tree][fold]") {
     }
     CHECK(most == TreeConfig{}.max_tips_per_trunk);
 }
+
+// ---- No-tip zones (TreeConfig::zones) ----
+
+namespace {
+
+TreeConfig withZones(std::vector<CosmeticSpec::Exclusion> z) {
+    TreeConfig tc;
+    tc.zones = std::make_shared<const std::vector<CosmeticSpec::Exclusion>>(std::move(z));
+    return tc;
+}
+
+}  // namespace
+
+TEST_CASE("a support that stands on the model keeps its foot out of a zone that keeps supports off", "[tree]") {
+    const Built plain = build(sidewaysCap());
+    std::vector<Vec3> anchors;
+    for (const auto& P : plain.tree.pillars)
+        if (P.on_model) anchors.push_back(P.anchor_contact);
+    REQUIRE(anchors.size() >= 3);
+    std::vector<CosmeticSpec::Exclusion> zones;
+    for (size_t i = 0; i < 3; ++i) zones.push_back({anchors[i], 2.5, {}, true});
+    const Built b = build(sidewaysCap(), 5.0, withZones(zones));
+    CHECK(b.tree.dropped_points == 0);
+    size_t standing = 0;
+    for (const auto& P : b.tree.pillars) {
+        if (!P.on_model) continue;
+        ++standing;
+        for (const auto& z : zones) CHECK_FALSE(inZone(z, P.anchor_contact, P.anchor_normal));
+    }
+    CHECK(standing > 0);
+    for (const auto& w : b.tree.warnings) CHECK(w.code != "support_in_zone");
+    // A zone that does not keep supports off changes nothing for them.
+    for (auto& z : zones) z.supports_too = false;
+    const Built same = build(sidewaysCap(), 5.0, withZones(zones));
+    CHECK(same.tree.pillars.size() == plain.tree.pillars.size());
+}
+
+TEST_CASE("with no spot outside a zone a support stands in it, and says so", "[tree]") {
+    const Built plain = build(sidewaysCap());
+    const BBox3 box = plain.model.bbox();
+    const Built b = build(sidewaysCap(), 5.0, withZones({{box.center(), 1000.0, {}, true}}));
+    CHECK(b.tree.dropped_points == 0);  // soft: the tip is still held
+    size_t said = 0;
+    for (const auto& w : b.tree.warnings) said += w.code == "support_in_zone";
+    CHECK(said > 0);
+}
+
+TEST_CASE("a tip's contact is never moved into a zone", "[tree]") {
+    // As "a tip with no way down at any size is moved a little across the same face": it goes 0.5 mm past the fin.
+    TriangleMesh m = makeBox({-5, -5, 12}, {5, 5, 14});
+    m.append(makeBox({-5, -5, 5}, {-0.35, 5, 12}));
+    m.append(makeBox({0.1, -5, 9}, {0.3, 5, 12}));
+    const double raft = PrinterProfile::saturn4Ultra16k().minRaftThickness();
+    const SupportTree free = buildSupportTree(m, {ceilingTip(-0.12, 0.4)}, TreeConfig{}, raft);
+    REQUIRE(free.heads.size() == 1);
+    const Vec3 first = free.heads[0].contact;
+    const CosmeticSpec::Exclusion zone{first, 0.3};  // where it went
+    const SupportTree t = buildSupportTree(m, {ceilingTip(-0.12, 0.4)}, withZones({zone}), raft);
+    if (t.heads.size() == 1) {
+        CHECK(t.heads[0].moved > 0.5);  // a ring further out
+        CHECK_FALSE(inZone(zone, t.heads[0].contact, {0, 0, -1}));
+    } else {
+        CHECK(t.dropped_points == 1);
+    }
+    // A tip planned inside the zone (a tip of yours) may stay and move about in it.
+    const SupportTree own = buildSupportTree(m, {ceilingTip(-0.12, 0.4)}, withZones({{{0, 0, 12}, 6.0}}), raft);
+    CHECK(own.heads.size() == 1);
+}

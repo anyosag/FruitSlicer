@@ -554,7 +554,16 @@ TEST_CASE("Jobs: a job saved before parts (version 2) still opens the same", "[g
         CHECK_FALSE(k.contains("parts"));
         CHECK(k["placement"] == j["placement"]);
         CHECK(k["orient"] == j["orient"]);
-        CHECK(k["supports"]["edits"] == j["supports"]["edits"]);
+        // The edits as they were (an older FruitSlicer ignores what a zone now adds: its reach and whether supports
+        // stay out of it; this one's zone had neither, and keeps neither a face nor a ban on supports).
+        json edits = k["supports"]["edits"];
+        for (json& e : edits) {
+            CHECK(e["through"] == false);
+            CHECK(e["supports_too"] == false);
+            e.erase("through");
+            e.erase("supports_too");
+        }
+        CHECK(edits == j["supports"]["edits"]);
         CHECK(k["hollow"]["holes"] == j["hollow"]["holes"]);
     }
 }
@@ -792,4 +801,34 @@ TEST_CASE("Parts: what was kept for a job is never taken for another job's", "[g
     CHECK_FALSE(sameJob(seen, second));
     CHECK_FALSE(sameJob(std::weak_ptr<const Document>{}, second));
     CHECK_FALSE(sameJob(seen, nullptr));
+}
+
+TEST_CASE("Jobs: a zone's reach, whether supports stay out of it, and zones placed anyway come back", "[gui][parts][jobs]") {
+    const auto doc = jobOf({partOf(cube(12), "cube", {0, 0})});
+    TipEdit face;
+    face.kind = TipEdit::Kind::Zone;
+    face.part = doc->part().id();
+    face.at = {6, 6, 0};
+    face.normal = {0, 0, -1};
+    face.radius = 2.5;
+    TipEdit ball = face;
+    ball.at = {3, 3, 0};
+    ball.through = true;
+    ball.supports_too = false;
+    doc->supports.edits = {face, ball};
+    doc->supports.accepted_zones.push_back({face.part, face.at});
+    const std::string path = (dir() / "zones.fruitjob").string();
+    saveJob(path, *doc);
+    const OpenedJob o = openJob(path, kPrinter, fruit::JobControl::none());
+    const Document& d = *o.doc;
+    REQUIRE(d.supports.edits.size() == 2);
+    CHECK(d.supports.edits[0].normal.z == Approx(-1));
+    CHECK_FALSE(d.supports.edits[0].through);
+    CHECK(d.supports.edits[0].supports_too);
+    CHECK(d.supports.edits[1].through);
+    CHECK_FALSE(d.supports.edits[1].supports_too);
+    REQUIRE(d.supports.accepted_zones.size() == 1);
+    CHECK(d.supports.accepted_zones[0].part == d.part().id());
+    CHECK(d.supports.accepted_zones[0].at.x == Approx(6));
+    CHECK_FALSE(d.unsaved());
 }

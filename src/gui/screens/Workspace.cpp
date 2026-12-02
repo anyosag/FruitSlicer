@@ -540,7 +540,7 @@ void topPill(App& app, Document* doc, ImVec2 origin, ImVec2 size) {
     std::string hint_text;
     if (app.editingTips()) {
         hint = app.tipTool() == App::TipTool::Add    ? "Click the model to add a tip · [ and ] change the selected tip's size"
-               : app.tipTool() == App::TipTool::Zone ? "Click the model to keep tips away from there"
+               : app.tipTool() == App::TipTool::Zone ? "Click the model to keep tips away from there · [ and ] change the size"
                                                      : "Click a tip to select it · drag it to move it · Delete removes it · "
                                                        "[ and ] change its size";
     } else if (app.step() == Step::Supports && !doc->supports.result) {

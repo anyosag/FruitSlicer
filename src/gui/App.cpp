@@ -25,6 +25,7 @@
 #if FRUIT_WIFI
 #include "net/testing/MockPrinter.h"
 #endif
+#include "mesh/Primitives.h"
 #include "support/SupportSettings.h"
 
 #include "Dialogs.h"
@@ -2035,6 +2036,10 @@ void App::setTipEdits(std::vector<TipEdit> edits, std::optional<fruit::Vec3> sel
     tip_undo_.push_back(doc_->supports.edits);
     tip_redo_.clear();
     doc_->supports.edits = std::move(edits);
+    // The zone picked is still one (edits are numbered by their place: one taken away shifts the rest).
+    if (zone_picked_ >= static_cast<int>(doc_->supports.edits.size()) ||
+        (zone_picked_ >= 0 && doc_->supports.edits[static_cast<std::size_t>(zone_picked_)].kind != TipEdit::Kind::Zone))
+        zone_picked_ = -1;
     rebuildTips(select);
 }
 
@@ -2135,7 +2140,8 @@ void App::rebuildTips(std::optional<fruit::Vec3> select) {
     // Edits made since the tips were planned go on top: only the tree is built
     // again. Taking back one the planner worked around would leave its hole or
     // zone behind, so then the tips are planned again, around the rest.
-    const bool replan = !planStillFits(prev->plan_edits, edits);
+    const bool replan = force_replan_ || !planStillFits(prev->plan_edits, edits);
+    force_replan_ = false;
     const int rev = doc_->supports.result_revision;
     const std::int64_t settings = doc_->supports.result_settings;
     std::weak_ptr<Document> target = doc_;
@@ -2264,19 +2270,72 @@ void App::addTipAt(const fruit::Vec3& pos, const fruit::Vec3& normal) {
     setTipEdits(std::move(edits), pos);  // the new tip is selected, for [ and ]
 }
 
-void App::addZoneAt(const fruit::Vec3& pos) {
+void App::addZoneAt(const fruit::Vec3& pos, const fruit::Vec3& normal) {
     if (!doc_) return;
     const int part = partAt(pos);
     const Part* on = doc_->findPart(part);
     if (!on) return;
+    const fruit::Transform m = on->transform().inverse();  // kept on the part it is on
     TipEdit e;
     e.kind = TipEdit::Kind::Zone;
     e.part = part;
-    e.at = on->transform().inverse().apply(pos);
-    e.radius = kZoneRadius;
+    e.at = m.apply(pos);
+    e.normal = fruit::normalized(m.applyLinear(normal));  // the face it is drawn on
+    e.radius = zone_across_ / 2;
+    e.through = zone_through_;
+    e.supports_too = zone_supports_too_;
     std::vector<TipEdit> edits = doc_->supports.edits;
     edits.push_back(e);
     setTipEdits(std::move(edits));
+    zone_picked_ = static_cast<int>(doc_->supports.edits.size()) - 1;
+}
+
+void App::drawZones() {
+    if (!doc_ || !doc_->supports.fresh(doc_->revision(), doc_->supportSettings())) return;
+    editTips(true);
+    if (tip_editing_) tip_tool_ = TipTool::Zone;
+}
+
+void App::changeZone(int edit, double across, bool through, bool supports_too) {
+    if (!doc_ || edit < 0 || edit >= static_cast<int>(doc_->supports.edits.size())) return;
+    std::vector<TipEdit> edits = doc_->supports.edits;
+    TipEdit& e = edits[static_cast<std::size_t>(edit)];
+    if (e.kind != TipEdit::Kind::Zone) return;
+    e.radius = std::clamp(across, 1.0, 12.0) / 2;
+    e.through = through;
+    e.supports_too = supports_too;
+    // An older zone has no face yet: on one now, the face at its middle.
+    if (!through && fruit::norm(e.normal) == 0)
+        if (const Part* on = doc_->findPart(e.part)) {
+            const fruit::ClosestPoint c = pickTree().closest(on->transform().apply(e.at));
+            if (c.face >= 0)
+                e.normal = fruit::normalized(on->transform().inverse().applyLinear(
+                    doc_->placed().faceNormal(static_cast<std::size_t>(c.face))));
+        }
+    setTipEdits(std::move(edits));
+}
+
+void App::deleteZone(int edit) {
+    zone_picked_ = -1;
+    undoTipEdit(edit);
+}
+
+void App::acceptZone(const AcceptedZone& zone) {
+    if (!doc_) return;
+    auto& list = doc_->supports.accepted_zones;
+    if (std::find(list.begin(), list.end(), zone) == list.end()) list.push_back(zone);
+}
+
+void App::keepTipNear(const fruit::Vec3& where) {
+    if (!doc_) return;
+    const fruit::ClosestPoint c = pickTree().closest(where);
+    if (c.face < 0) return;
+    addTipAt(c.point, doc_->placed().faceNormal(static_cast<std::size_t>(c.face)));
+}
+
+void App::planAroundZones() {
+    force_replan_ = true;
+    rebuildTips(std::nullopt);
 }
 
 void App::moveTip(int index, const fruit::Vec3& to, const fruit::Vec3& normal) {
@@ -2363,6 +2422,48 @@ void addMarker(fruit::TriangleMesh& m, const fruit::Vec3& c, double r) {
     for (const auto& v : d) m.vertices.push_back(c + v);
     const int f[8][3] = {{0, 2, 4}, {2, 1, 4}, {1, 3, 4}, {3, 0, 4}, {2, 0, 5}, {1, 2, 5}, {3, 1, 5}, {0, 3, 5}};
     for (const auto& t : f) m.faces.push_back({base + t[0], base + t[1], base + t[2]});
+}
+
+// A zone as it lies on the model: a flat patch on the face it was drawn on (each point of its rim put on the model,
+// and pulled in where the face ends or turns), or, for one that reaches through the part, a ball. `model` and
+// `tree` are the placed model and its index.
+void addZonePatch(fruit::TriangleMesh& m, fruit::CosmeticSpec::Exclusion z, bool ball, const fruit::TriangleMesh& model,
+                  const fruit::AabbTree& tree) {
+    using fruit::Vec3;
+    if (ball) {
+        fruit::appendSphere(m, z.center, z.radius, 24);
+        return;
+    }
+    if (!z.face()) {  // a zone with no face of its own: the face at its middle
+        const fruit::ClosestPoint c = tree.closest(z.center);
+        if (c.face < 0) return;
+        z.normal = model.faceNormal(static_cast<std::size_t>(c.face));
+    }
+    const Vec3 n = fruit::normalized(z.normal);
+    const Vec3 a = fruit::normalized(std::abs(n.z) < 0.9 ? fruit::cross(n, Vec3{0, 0, 1}) : fruit::cross(n, Vec3{1, 0, 0}));
+    const Vec3 b = fruit::cross(n, a);
+    constexpr int kRim = 40;
+    constexpr double kLift = 0.04;  // mm off the face, so it shows over it
+    const auto centre = static_cast<int32_t>(m.vertices.size());
+    m.vertices.push_back(z.center + n * kLift);
+    for (int k = 0; k < kRim; ++k) {
+        const double ang = 2 * 3.14159265358979323846 * k / kRim;
+        const Vec3 dir = a * std::cos(ang) + b * std::sin(ang);
+        Vec3 v = z.center + n * kLift;
+        for (double f = 1.0; f >= 0.15; f -= 0.15) {
+            const Vec3 q = z.center + dir * (z.radius * f);
+            const fruit::ClosestPoint c = tree.closest(q);
+            if (c.face < 0) continue;
+            const Vec3 fn = model.faceNormal(static_cast<std::size_t>(c.face));
+            if (fruit::distance(c.point, q) < 0.8 && fruit::inZone(z, c.point, fn)) {
+                v = c.point + fn * kLift;
+                break;
+            }
+        }
+        m.vertices.push_back(v);
+    }
+    for (int k = 0; k < kRim; ++k)
+        m.faces.push_back({centre, centre + 1 + k, centre + 1 + (k + 1) % kRim});
 }
 
 }  // namespace
@@ -2688,7 +2789,20 @@ void App::syncScene() {
     }
     // What may not print, for these supports (null: not replayed yet, or they are out of date).
     const RiskReport* replay = risk();
-    if (scene_for_ != s.result || scene_shown_ != shown_gen_ || scene_risk_.get() != replay) {
+    const bool zones_stale = scene_for_ != s.result || zone_mesh_edits_ != s.edits;
+    if (scene_for_ != s.result || scene_shown_ != shown_gen_ || scene_risk_.get() != replay || zones_stale) {
+        if (zones_stale) {
+            // The no-tip zones, yours and what drain holes keep clear, as they lie on the model.
+            zone_mesh_ = fruit::TriangleMesh{};
+            kept_mesh_ = fruit::TriangleMesh{};
+            const fruit::TriangleMesh& model = doc_->placed();
+            const fruit::AabbTree& tree = pickTree();
+            for (const JobZone& z : zonesFor(*doc_, s.edits, s.result->hollow, -1)) {
+                const bool ball = z.from == JobZone::From::Zone && s.edits[static_cast<std::size_t>(z.edit)].through;
+                addZonePatch(z.from == JobZone::From::Hole ? kept_mesh_ : zone_mesh_, z.z, ball, model, tree);
+            }
+            zone_mesh_edits_ = s.edits;
+        }
         if (scene_for_ != s.result || scene_shown_ != shown_gen_) {
             tip_meshes_.assign(5, fruit::TriangleMesh{});
             for (const auto& p : shownTips())
@@ -2715,6 +2829,8 @@ void App::syncScene() {
             meshes.push_back(replay && st > 0 ? &replay->heat[of].steps[st] : nullptr);
     // The slots and holes kept clear, filled in (the Why view).
     meshes.push_back(&detail_mesh_);
+    meshes.push_back(&zone_mesh_);
+    meshes.push_back(&kept_mesh_);
     renderer_.setExtras(meshes, scene_key_);
     const bool fresh = s.fresh(doc_->revision(), doc_->supportSettings());
     const bool why = supports_view_ == SupportsView::Why;
@@ -2735,6 +2851,10 @@ void App::syncScene() {
             renderer_.setExtraStyle(9 + static_cast<std::size_t>(of * kHeatSteps + st), heatStepColour(st),
                                     heat && st > 0 && static_cast<int>(risk_heat_of_) == of, true);
     renderer_.setExtraStyle(9 + 2 * static_cast<std::size_t>(kHeatSteps), kKeptClearColour, why && fresh && !tip_editing_);
+    // The no-tip zones, on every view but Risk (its colours are for what may let go): yours, then the app's.
+    const bool zones_on = (show_zones_ || tip_editing_) && fresh && supports_view_ != SupportsView::Risk;
+    renderer_.setExtraStyle(10 + 2 * static_cast<std::size_t>(kHeatSteps), kKeptClearColour, zones_on, true, 0.55f);
+    renderer_.setExtraStyle(11 + 2 * static_cast<std::size_t>(kHeatSteps), 0x8FE0E6, zones_on, true, 0.35f);
 }
 
 void App::chooseSample() {
@@ -4308,6 +4428,8 @@ void App::keys() {
     }
     const ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput || io.KeyCtrl || io.KeyAlt || io.KeySuper) return;
+    if (screen_ == Screen::Job && step_ == Step::Supports && !tip_editing_ && doc_ && ImGui::IsKeyPressed(ImGuiKey_Z, false))
+        drawZones();
     if (screen_ == Screen::Job && step_ == Step::Supports && tip_editing_ && doc_) {
         const int sel = doc_->supports.selected_tip;
         if (ImGui::IsKeyPressed(ImGuiKey_V, false)) tip_tool_ = TipTool::Select;
@@ -4315,7 +4437,15 @@ void App::keys() {
         if (ImGui::IsKeyPressed(ImGuiKey_Z, false)) tip_tool_ = TipTool::Zone;
         if (sel >= 0 && (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false)))
             deleteTip(sel);
-        if (sel >= 0 && doc_->supports.result &&
+        if (tip_tool_ == TipTool::Zone &&
+            (ImGui::IsKeyPressed(ImGuiKey_LeftBracket, false) || ImGui::IsKeyPressed(ImGuiKey_RightBracket, false))) {
+            const double step = ImGui::IsKeyPressed(ImGuiKey_RightBracket, false) ? 0.5 : -0.5;
+            zone_across_ = std::clamp(zone_across_ + step, 1.0, 12.0);
+            if (zone_picked_ >= 0 && zone_picked_ < static_cast<int>(doc_->supports.edits.size())) {
+                const TipEdit& e = doc_->supports.edits[static_cast<std::size_t>(zone_picked_)];
+                changeZone(zone_picked_, 2 * e.radius + step, e.through, e.supports_too);
+            }
+        } else if (sel >= 0 && doc_->supports.result &&
             (ImGui::IsKeyPressed(ImGuiKey_LeftBracket, false) || ImGui::IsKeyPressed(ImGuiKey_RightBracket, false))) {
             static const double sizes[] = {0.2, 0.3, 0.4, 0.6};
             const fruit::SupportPoint* p = shownTip(sel);

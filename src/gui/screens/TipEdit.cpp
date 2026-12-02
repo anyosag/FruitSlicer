@@ -14,6 +14,7 @@
 #include "Theme.h"
 #include "Widgets.h"
 #include "screens/JobParts.h"
+#include "support/CosmeticField.h"
 
 namespace gui::screens::parts {
 
@@ -35,16 +36,92 @@ int classOf(double diameter) {
 
 }  // namespace
 
+// What a zone where the mouse is would take, as a card: green when every spot stays held, amber when it leaves
+// the middle of it too far from a tip or takes the tip a part starts on. An estimate: the exact check runs once
+// the zone is placed.
+void zoneEffectCard(const App::ZoneHover& h) {
+    const bool bare = h.valid && h.effect.fit_across > 0, mid_air = h.valid && h.effect.islands > 0;
+    const bool warn = bare || mid_air;
+    const ImU32 bg = !h.valid || h.effect.takes == 0 ? col::Panel : warn ? col::WarnBg : col::OkBg;
+    const ImU32 border = !h.valid || h.effect.takes == 0 ? col::Border : warn ? col::WarnBorder : IM_COL32(0x2C, 0x6A, 0x4C, 255);
+    beginCard("zone_effect", ImVec2(0, 0), 12, bg, border);
+    if (!h.valid) {
+        text("Move over the model to see what a zone there would take.", fonts().regular, size::Help, col::TextMuted, true);
+    } else if (h.effect.takes == 0) {
+        text("Takes no tips here", fonts().semibold, size::Body, col::Text);
+        text("No tip faces this way within the zone: on a wall or a face with nothing under it a zone does nothing.",
+             fonts().regular, size::Help, col::TextSecondary, true);
+    } else {
+        const std::string head = strf("Takes %zu %s", h.effect.takes, h.effect.takes == 1 ? "tip" : "tips");
+        text(head.c_str(), fonts().semibold, size::Body, col::Text);
+        std::string body;
+        if (mid_air) body = "A part starts in mid-air here: the zone would take the tip it stands on, and it would float. Make the zone smaller, or put a tip of yours there after.";
+        else if (bare)
+            body = strf("The middle of it would be %.1f mm from the nearest tip left, and a tip holds about %.1f mm around it. "
+                        "At %.1f mm across every spot stays held.",
+                        h.effect.middle_to_tip, h.reach, h.effect.fit_across);
+        else body = "Every spot around it stays held by a tip beside it (an estimate; checked once it is placed).";
+        text(body.c_str(), fonts().regular, size::Help, col::TextSecondary, true);
+    }
+    endCard();
+}
+
+// The Zone tool's controls: for the zone picked in the list or the view, else for the next one drawn.
+void zoneControls(App& app, Document& doc) {
+    const std::vector<TipEdit>& edits = doc.supports.edits;
+    const int picked = app.pickedZone();
+    const bool have = picked >= 0 && picked < static_cast<int>(edits.size()) &&
+                      edits[static_cast<std::size_t>(picked)].kind == TipEdit::Kind::Zone;
+    double across = app.zoneAcross();
+    bool through = app.zoneThrough(), supports_too = app.zoneSupportsToo();
+    if (have) {
+        const TipEdit& e = edits[static_cast<std::size_t>(picked)];
+        across = 2 * e.radius, through = e.through, supports_too = e.supports_too;
+    }
+    const auto apply = [&](double a, bool t, bool sup) {
+        if (have) {
+            app.changeZone(picked, a, t, sup);
+        } else {
+            app.zoneAcross() = a;
+            app.zoneThrough() = t;
+            app.zoneSupportsToo() = sup;
+        }
+    };
+    groupLabel(have ? "Picked zone" : "No-tip zone");
+    text(have ? "Change it here, or pick another zone in the list."
+              : "Click the model where no tip should go. The zone lies on the face you click, and you see what it takes first.",
+         fonts().regular, size::Help, col::TextMuted, true);
+    ImGui::Dummy(ImVec2(0, 6));
+    float f = static_cast<float>(across);
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderFloat("##zone_across", &f, 1.0f, 12.0f, "%.1f mm across");
+    if (have ? ImGui::IsItemDeactivatedAfterEdit() : ImGui::IsItemEdited()) apply(f, through, supports_too);
+    text("[ and ] change the size too", fonts().regular, size::Help, col::TextMuted);
+    ImGui::Dummy(ImVec2(0, 6));
+    groupLabel("Reaches");
+    if (segmentButton("This face only", !through) && through) apply(across, false, supports_too);
+    ImGui::SameLine(0, 4);
+    if (segmentButton("Through the part", through) && !through) apply(across, true, supports_too);
+    ImGui::Dummy(ImVec2(0, 6));
+    if (radioCard("zone_supports", "No support stands here either",
+                  "A support that stands on the model touches it with a small tip. Inside a zone it finds another spot.",
+                  supports_too))
+        apply(across, through, !supports_too);
+    ImGui::Dummy(ImVec2(0, 6));
+    if (!have) zoneEffectCard(app.zoneHover());
+}
+
 void tipEditPanel(App& app, Document& doc) {
     ImGui::Dummy(ImVec2(0, 6));
-    groupLabel("Size for new tips");
-    for (int c = 1; c < 4; ++c) {
-        if (segmentButton((std::string(kSizes[c]) + " mm").c_str(), app.newTipClass() == c)) app.newTipClass() = c;
-        if (c < 3) ImGui::SameLine(0, 4);
+    if (app.tipTool() == App::TipTool::Zone) {
+        zoneControls(app, doc);
+    } else {
+        groupLabel("Size for new tips");
+        for (int c = 1; c < 4; ++c) {
+            if (segmentButton((std::string(kSizes[c]) + " mm").c_str(), app.newTipClass() == c)) app.newTipClass() = c;
+            if (c < 3) ImGui::SameLine(0, 4);
+        }
     }
-    ImGui::Dummy(ImVec2(0, 6));
-    if (radioCard("zones", "Show no-tip zones", "Where deleted tips were, and the zones you drew.", app.showZones()))
-        app.showZones() = !app.showZones();
     ImGui::Dummy(ImVec2(0, 8));
     tipEditSelected(app, doc);
     ImGui::Dummy(ImVec2(0, 8));
@@ -74,7 +151,8 @@ void tipEditPanel(App& app, Document& doc) {
             if (!t.find(edits[static_cast<std::size_t>(i)].part)) continue;
             const auto [title, detail] = describeEdit(edits[static_cast<std::size_t>(i)], t);
             ImGui::PushID(i);
-            beginCard("e", ImVec2(0, 0), 10, col::Panel, col::Border);
+            const bool zone = edits[static_cast<std::size_t>(i)].kind == TipEdit::Kind::Zone;
+            beginCard("e", ImVec2(0, 0), 10, col::Panel, zone && app.pickedZone() == i ? col::Accent : col::Border);
             const float y = ImGui::GetCursorPosY();
             text(title.c_str(), fonts().semibold, size::Body, col::Text);
             text(detail.c_str(), fonts().regular, size::Help, col::TextMuted, true);
@@ -84,6 +162,11 @@ void tipEditPanel(App& app, Document& doc) {
             ImGui::SetCursorPos(ImVec2(ImGui::GetCursorStartPos().x + ImGui::GetContentRegionAvail().x - lw, y));
             if (linkButton("Undo")) app.undoTipEdit(i);
             endCard();
+            // A zone's card picks it: its ring and size handle show in the view, and the controls above change it.
+            if (zone && ImGui::IsItemClicked()) {
+                app.pickedZone() = i;
+                app.tipTool() = App::TipTool::Zone;
+            }
             ImGui::PopID();
         }
         ImGui::EndChild();
@@ -151,20 +234,40 @@ void tipEditOverlay(App& app, Document& doc, ImVec2 origin, ImVec2 size, const f
     };
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const PartFrames frames = doc.frames();
-    // No-tip zones: a ring the zone's size, at its centre.
-    if (app.showZones()) {
-        for (const TipEdit& e : s.edits) {
-            if (e.kind != TipEdit::Kind::Delete && e.kind != TipEdit::Kind::Zone && e.kind != TipEdit::Kind::Move)
-                continue;
-            const fruit::Transform* t = frames.find(e.part);
-            if (!t) continue;  // its part is not on the plate
-            const fruit::Vec3 c = t->apply(e.at);
-            const double rad = e.radius;
-            ImVec2 a, b;
-            if (!project(c, &a) || !project({c.x + rad, c.y, c.z}, &b)) continue;
-            const float px = std::max(4.0f, std::hypot(b.x - a.x, b.y - a.y));
-            dl->AddCircleFilled(a, px, IM_COL32(0xFF, 0x6B, 0x6B, 40), 32);
-            dl->AddCircle(a, px, IM_COL32(0xFF, 0x6B, 0x6B, 200), 32, 1.5f);
+    // A circle `r` mm across the plane through `c` facing `n`, seen from here, as screen points.
+    const auto ringOf = [&](const fruit::Vec3& c, const fruit::Vec3& n, double r, std::vector<ImVec2>& out) {
+        const fruit::Vec3 nn = fruit::normalized(n);
+        const fruit::Vec3 a = fruit::normalized(std::abs(nn.z) < 0.9 ? fruit::cross(nn, fruit::Vec3{0, 0, 1})
+                                                                      : fruit::cross(nn, fruit::Vec3{1, 0, 0}));
+        const fruit::Vec3 b = fruit::cross(nn, a);
+        out.clear();
+        for (int k = 0; k < 48; ++k) {
+            const double ang = 2 * 3.14159265358979323846 * k / 48;
+            ImVec2 q;
+            if (project(c + (a * std::cos(ang) + b * std::sin(ang)) * r + nn * 0.05, &q)) out.push_back(q);
+        }
+    };
+    // The zones themselves are drawn on the model (App::syncScene); here, the picked one's ring and size dot.
+    const std::vector<JobZone> zones = zonesFor(doc, s.edits, s.result->hollow, -1);
+    const JobZone* picked = nullptr;
+    for (const JobZone& z : zones)
+        if (z.edit >= 0 && z.edit == app.pickedZone() && z.from == JobZone::From::Zone) picked = &z;
+    static bool resizing = false;
+    static double resize_radius = 0;
+    std::vector<ImVec2> ring;
+    ImVec2 dot{};
+    bool dot_shown = false;
+    fruit::Vec3 picked_n{0, 0, 1};
+    if (picked) {
+        picked_n = picked->z.face() ? picked->z.normal : fruit::Vec3{0, 0, 1};
+        const double r = resizing ? resize_radius : picked->z.radius;
+        ringOf(picked->z.center, picked_n, r, ring);
+        if (ring.size() > 2) {
+            dl->AddPolyline(ring.data(), static_cast<int>(ring.size()), col::Accent, 2.0f, ImDrawFlags_Closed);
+            dot = ring.front();
+            dot_shown = true;
+            dl->AddCircleFilled(dot, 6, col::Accent, 16);
+            dl->AddCircle(dot, 6, IM_COL32(0x1A, 0x12, 0x08, 255), 16, 1.5f);
         }
     }
     // Your tips, ringed in the accent colour; the selected one stronger.
@@ -183,8 +286,8 @@ void tipEditOverlay(App& app, Document& doc, ImVec2 origin, ImVec2 size, const f
     // Legend.
     {
         const ImVec2 p(origin.x + kToolPanelRight + 16, origin.y + size.y - 34);  // clear of the floating panel
-        dl->AddCircleFilled(ImVec2(p.x + 6, p.y + 8), 6, IM_COL32(0xFF, 0x6B, 0x6B, 60), 16);
-        dl->AddCircle(ImVec2(p.x + 6, p.y + 8), 6, IM_COL32(0xFF, 0x6B, 0x6B, 200), 16, 1.5f);
+        dl->AddCircleFilled(ImVec2(p.x + 6, p.y + 8), 6, IM_COL32(0x46, 0xC2, 0xCB, 80), 16);
+        dl->AddCircle(ImVec2(p.x + 6, p.y + 8), 6, IM_COL32(0x46, 0xC2, 0xCB, 230), 16, 1.5f);
         ImGui::PushFont(fonts().regular, size::Help);
         dl->AddText(ImVec2(p.x + 18, p.y + 1), col::TextSecondary, "no-tip zone");
         dl->AddCircle(ImVec2(p.x + 112, p.y + 8), 6, col::Accent, 16, 1.5f);
@@ -216,6 +319,25 @@ void tipEditOverlay(App& app, Document& doc, ImVec2 origin, ImVec2 size, const f
             },
             m.x, m.y, 12, [&](const fruit::Vec3& p) { return app.hiddenFromCamera(p); });
     };
+    // The picked zone's size dot: hold it and drag to resize.
+    if (dot_shown && !resizing && inside && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsAnyItemHovered() &&
+        (dot.x - m.x) * (dot.x - m.x) + (dot.y - m.y) * (dot.y - m.y) < 10 * 10) {
+        resizing = true;
+        resize_radius = picked->z.radius;
+    }
+    if (resizing) {
+        fruit::Vec3 pos, n;
+        if (picked && ray(&pos, &n)) resize_radius = std::clamp(fruit::distance(pos, picked->z.center), 0.5, 6.0);
+        if (!picked || ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+            if (picked) {
+                const TipEdit& e = s.edits[static_cast<std::size_t>(picked->edit)];
+                app.changeZone(picked->edit, 2 * resize_radius, e.through, e.supports_too);
+            }
+            resizing = false;
+        }
+        return;  // nothing else while it is held
+    }
+    if (app.tipTool() != App::TipTool::Zone) app.zoneHover() = App::ZoneHover{};
     int& drag = app.draggingTip();
     if (app.tipTool() == App::TipTool::Select) {
         if (inside && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !io.KeyShift && !ImGui::IsAnyItemHovered()) {
@@ -239,14 +361,60 @@ void tipEditOverlay(App& app, Document& doc, ImVec2 origin, ImVec2 size, const f
         } else if (inside && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 9 &&
                    !ImGui::IsAnyItemHovered() && nearestTip() < 0) {
             app.selectTip(-1);
+            // On a zone: pick it (its ring and size dot show, and the Zone tool's controls change it).
+            fruit::Vec3 pos, n;
+            if (ray(&pos, &n))
+                for (const JobZone& z : zones)
+                    if (z.from == JobZone::From::Zone && fruit::inZone(z.z, pos, n)) {
+                        app.pickedZone() = z.edit;
+                        app.tipTool() = App::TipTool::Zone;
+                    }
+        }
+    } else if (app.tipTool() == App::TipTool::Zone) {
+        // The zone as it would lie where the mouse is, and the tips it would take.
+        fruit::Vec3 pos, n;
+        App::ZoneHover& h = app.zoneHover();
+        h = App::ZoneHover{};
+        if (inside && !ImGui::IsAnyItemHovered() && ray(&pos, &n)) {
+            const double across = app.zoneAcross(), reach = s.result->cfg.coverage.maxRadius();
+            h.valid = true;
+            h.at = pos;
+            h.normal = n;
+            h.reach = reach;
+            h.effect = zoneEffect(tips, pos, n, across, app.zoneThrough(), reach);
+            const bool warn = h.effect.fit_across > 0 || h.effect.islands > 0;
+            ringOf(pos, app.zoneThrough() ? fruit::Vec3{0, 0, 1} : n, across / 2, ring);
+            if (ring.size() > 2) {
+                dl->AddConvexPolyFilled(ring.data(), static_cast<int>(ring.size()),
+                                        warn ? IM_COL32(0xF2, 0xB8, 0x4B, 50) : IM_COL32(0x46, 0xC2, 0xCB, 50));
+                dl->AddPolyline(ring.data(), static_cast<int>(ring.size()), warn ? col::Warn : IM_COL32(0x46, 0xC2, 0xCB, 255),
+                                2.0f, ImDrawFlags_Closed);
+            }
+            fruit::CosmeticSpec::Exclusion z{pos, across / 2};
+            if (!app.zoneThrough()) z.normal = n;
+            for (const fruit::SupportPoint& t : tips) {
+                ImVec2 q;
+                if (t.category != fruit::PointCategory::Manual && fruit::inZone(z, t.pos, t.normal) && project(t.pos, &q))
+                    dl->AddCircle(q, 7, col::Accent, 16, 2.0f);
+            }
+            // A chip beside the mouse: what it takes, and whether everything stays held.
+            const std::string chip = h.effect.takes == 0 ? std::string("takes no tips")
+                                     : h.effect.islands > 0 ? strf("−%zu tips · a part would float", h.effect.takes)
+                                     : warn ? strf("−%zu tips · leaves a spot bare", h.effect.takes)
+                                            : strf("−%zu tips · all still held", h.effect.takes);
+            ImGui::PushFont(fonts().regular, size::Help);
+            const ImVec2 ts = ImGui::CalcTextSize(chip.c_str());
+            const ImVec2 a(m.x + 16, m.y - 30), b(a.x + ts.x + 20, a.y + ts.y + 12);
+            dl->AddRectFilled(a, b, col::Panel, 14);
+            dl->AddRect(a, b, warn ? col::WarnBorder : col::Border, 14);
+            dl->AddText(ImVec2(a.x + 10, a.y + 6), col::Text, chip.c_str());
+            ImGui::PopFont();
+            if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 9) app.addZoneAt(pos, n);
         }
     } else if (inside && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 9 &&
                !ImGui::IsAnyItemHovered()) {
         fruit::Vec3 pos, n;
-        if (ray(&pos, &n)) {
-            if (app.tipTool() == App::TipTool::Add) app.addTipAt(pos, n);
-            else app.addZoneAt(pos);
-        }
+        if (ray(&pos, &n)) app.addTipAt(pos, n);
     }
 }
 

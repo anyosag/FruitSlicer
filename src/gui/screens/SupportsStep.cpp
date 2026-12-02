@@ -987,9 +987,78 @@ void statusArea(App& app, Document& doc) {
 
 }  // namespace
 
+// "No-tip zones": the places the planner puts no tip, and no support stands on the model: the ones you drew, those
+// left where you deleted or moved a tip, and a line for what the app keeps clear (drain hole mouths). Each of yours
+// is found or taken away from its row.
+void zonesSection(App& app, Document& doc) {
+    const SupportState& s = doc.supports;
+    if (!s.result) return;
+    const SupportResult& r = *s.result;
+    const std::vector<JobZone> zones = zonesFor(doc, s.edits, r.hollow, -1);
+    std::size_t yours = 0, holes = 0;
+    for (const JobZone& z : zones) (z.from == JobZone::From::Hole ? holes : yours)++;
+    const std::string summary = zones.empty() ? "none" : strf("%zu%s", yours, holes ? strf(" · %zu kept clear", holes).c_str() : "");
+    if (!sectionHeader(app, kSectionZones, "No-tip zones", summary, false)) return;
+    text("The planner puts no tip in these places, and no support stands on the model there. Each one lies on the face "
+         "you drew it on.",
+         fonts().regular, size::Help, col::TextMuted, true);
+    ImGui::Dummy(ImVec2(0, 6));
+    // Those leaving spots with no tip, by their edit.
+    const std::vector<SupportProblem> problems = problemsNow(doc, r);
+    const auto bareOf = [&](int edit) {
+        for (const SupportProblem& p : problems)
+            if (p.code == "zone_bare" && p.zone_edit == edit && !p.accepted) return true;
+        return false;
+    };
+    const PartFrames frames = doc.frames();
+    for (const JobZone& z : zones) {
+        if (z.from == JobZone::From::Hole) continue;
+        const TipEdit& e = s.edits[static_cast<std::size_t>(z.edit)];
+        const bool bare = bareOf(z.edit);
+        ImGui::PushID(z.edit);
+        beginCard("zone", ImVec2(0, 0), 10, col::Card,
+                  app.pickedZone() == z.edit ? col::Accent : bare ? col::WarnBorder : col::Border);
+        const std::string detail = describeEdit(e, frames).second;
+        const float y = ImGui::GetCursorPosY();
+        text(z.name().c_str(), fonts().semibold, size::Body, bare ? col::Warn : col::Text);
+        text(detail.c_str(), fonts().regular, size::Help, col::TextMuted, true);
+        if (bare) text("Leaves spots with no tip: see Checks.", fonts().regular, size::Help, col::Warn, true);
+        const float after = ImGui::GetCursorPosY();
+        ImGui::PushFont(fonts().semibold, size::Body);
+        const float dw = ImGui::CalcTextSize("Delete").x, fw = ImGui::CalcTextSize("Find").x;
+        ImGui::PopFont();
+        const float right = ImGui::GetCursorStartPos().x + ImGui::GetContentRegionAvail().x;
+        ImGui::SetCursorPos(ImVec2(right - dw - fw - 14, y));
+        if (linkButton("Find")) {
+            app.pickedZone() = e.kind == TipEdit::Kind::Zone ? z.edit : -1;
+            app.focusOn(z.z.center);
+        }
+        ImGui::SetCursorPos(ImVec2(right - dw, y));
+        if (linkButton(e.kind == TipEdit::Kind::Zone ? "Delete" : "Undo")) {
+            if (e.kind == TipEdit::Kind::Zone) app.deleteZone(z.edit);
+            else app.undoTipEdit(z.edit);
+        }
+        // (Below the text again: an item grows the card, a moved cursor alone would not.)
+        ImGui::Dummy(ImVec2(0, std::max(0.0f, after - ImGui::GetCursorPosY())));
+        endCard();
+        ImGui::PopID();
+        ImGui::Dummy(ImVec2(0, 2));
+    }
+    if (holes > 0) {
+        text(strf("Kept clear by the app: %zu drain hole %s. No tip goes in a hole's mouth.", holes, holes == 1 ? "mouth" : "mouths")
+                 .c_str(),
+             fonts().regular, size::Help, col::TextMuted, true);
+        ImGui::Dummy(ImVec2(0, 4));
+    }
+    const bool can = s.fresh(doc.revision(), doc.supportSettings()) && !running(app);
+    if (secondaryButton("Draw a zone  (Z)", ImVec2(-1, 34), can)) app.drawZones();
+    ImGui::Dummy(ImVec2(0, 6));
+}
+
 void supportsPanel(App& app, Document& doc) {
     if (doc.partCount() > 1) scopeSwitch(app, doc);
     tipsSection(app, doc);
+    zonesSection(app, doc);
     raftSection(app, doc);
     if (doc.partCount() > 1) raftsSection(app, doc);
     // The tip picked in the view, and why it is there.
@@ -1084,7 +1153,22 @@ void problemCard(App& app, const SupportProblem& p, int i) {
     ImGui::PopFont();
     text(p.body.c_str(), fonts().regular, size::Body, col::TextSecondary, true);
     if (p.has_where) {
-        if (secondaryButton("Show", ImVec2(0, 0))) app.focusOn(p.where);
+        if (secondaryButton(p.zone.empty() ? "Show" : "Show where", ImVec2(0, 0))) app.focusOn(p.where);
+    }
+    // What can be done about a zone's problem, one button each.
+    if (p.code == "zone_bare" && !p.accepted) {
+        const std::shared_ptr<Document>& d = app.document();
+        const bool mine = d && p.zone_edit >= 0 && p.zone_edit < static_cast<int>(d->supports.edits.size()) &&
+                          d->supports.edits[static_cast<std::size_t>(p.zone_edit)].kind == TipEdit::Kind::Zone;
+        if (secondaryButton("Plan the tips around it", ImVec2(-1, 30))) app.planAroundZones();
+        if (mine && p.fit_mm > 0 && secondaryButton(strf("Shrink it to %.1f mm", p.fit_mm).c_str(), ImVec2(-1, 30))) {
+            const TipEdit& e = d->supports.edits[static_cast<std::size_t>(p.zone_edit)];
+            app.changeZone(p.zone_edit, p.fit_mm, e.through, e.supports_too);
+        }
+        if (p.has_where && secondaryButton("Keep a tip of mine there", ImVec2(-1, 30))) app.keepTipNear(p.where);
+        if (secondaryButton("Place it anyway", ImVec2(-1, 30))) app.acceptZone({p.zone_part, p.zone_at});
+    } else if (p.code == "island_in_zone" && p.has_where) {
+        if (secondaryButton("Keep a tip of mine there", ImVec2(-1, 30))) app.keepTipNear(p.where);
     }
     if (p.code.rfind("suction_cup", 0) == 0 || p.code == "resin_trap" || p.code == "cavity_ceiling" ||
         p.code == "hollow_accepted") {
@@ -1121,6 +1205,11 @@ void supportChecks(App& app, Document& doc) {
         if (i == 0) riskChecks(app, doc);
     }
     if (r.checks.empty()) riskChecks(app, doc);
+    if (const std::optional<SupportCheck> zc = zonesCheck(doc, r)) {
+        ImGui::PushID("zones_check");
+        checkRow("check", *zc);
+        ImGui::PopID();
+    }
     const std::vector<SupportProblem> problems = problemsNow(doc, r);  // with the hollows accepted since
     if (problems.empty()) return;
     ImGui::Dummy(ImVec2(0, 6));
@@ -1417,6 +1506,12 @@ void supportsViewPill(App& app, Document& doc) {
         if (!first) ImGui::SameLine(0, 4);
         first = false;
         if (segmentButton(label, app.supportsView() == v)) app.setSupportsView(v);
+    }
+    // The no-tip zones on the model, on every view but Risk.
+    if (app.supportsView() != SupportsView::Risk) {
+        const std::size_t zones = zonesFor(doc, doc.supports.edits, doc.supports.result->hollow, -1).size();
+        ImGui::SameLine(0, 12);
+        if (segmentButton(strf("Zones · %zu", zones).c_str(), app.showZones())) app.showZones() = !app.showZones();
     }
     // The Risk view: what the model is painted by.
     if (app.supportsView() == SupportsView::Risk && app.risk()) {

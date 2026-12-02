@@ -864,6 +864,7 @@ SupportResult lowerPeak(const Document& doc, const SupportSetup& s, JobPlan plan
         return n;
     };
 
+    const std::vector<JobZone> zones = zonesFor(doc, edits, r.hollow, -1);
     for (int round = 0; round < kPeakRounds && best > kPeakChance; ++round) {
         ctl.check();
         const std::string this_round = strf("round %d", round + 1);
@@ -895,6 +896,10 @@ SupportResult lowerPeak(const Document& doc, const SupportSetup& s, JobPlan plan
             return d_min;
         };
         auto addAt = [&](int part, fruit::SupportPoint q) {
+            // Not in a no-tip zone: a tip added there would only be taken away again (the zone wins), and the
+            // round would count it.
+            for (const JobZone& z : zones)
+                if (fruit::inZone(z.z, q.pos, q.normal)) return;
             q.pinned = true;
             q.id = fruit::stablePointId(q.pos, q.category);
             next[part].points.push_back(q);

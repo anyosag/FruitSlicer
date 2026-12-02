@@ -65,7 +65,7 @@ enum class OrientView { Settings, Results, Hollow };
 // How the Supports step draws the result. Risk: what may not print, painted on the model.
 enum class SupportsView { Supports, TipsOnly, Why, Risk };
 // The Supports panel's sections, each folded to a line of what it has, or open.
-enum SupportsSection { kSectionTips = 0, kSectionRaft = 1, kSectionRafts = 2 };
+enum SupportsSection { kSectionTips = 0, kSectionRaft = 1, kSectionRafts = 2, kSectionZones = 3 };
 
 struct HealthDialog {
     bool open = false;
@@ -587,7 +587,34 @@ public:
     bool& showZones() { return show_zones_; }
     int& draggingTip() { return dragging_tip_; }
     void addTipAt(const fruit::Vec3& pos, const fruit::Vec3& normal);  // printer coordinates
-    void addZoneAt(const fruit::Vec3& pos);
+    // A no-tip zone on the face at `pos` (printer coordinates) facing `normal`, as the zone controls are set
+    // (zoneAcross, zoneThrough, zoneSupportsToo).
+    void addZoneAt(const fruit::Vec3& pos, const fruit::Vec3& normal);
+    // "Draw a zone": tip editing on, the Zone tool in hand. Nothing while the supports are not fresh.
+    void drawZones();
+    double& zoneAcross() { return zone_across_; }          // mm, new zones' width
+    bool& zoneThrough() { return zone_through_; }          // new zones reach through the part
+    bool& zoneSupportsToo() { return zone_supports_too_; }  // and keep supports off the model too
+    int& pickedZone() { return zone_picked_; }             // the zone (its edit's index) picked in the list or view, or -1
+    // What a zone drawn where the mouse is now would take (the Zone tool over the model); `valid` false with the
+    // mouse off the model. Set each frame by the tip editor's view, read by its panel.
+    struct ZoneHover {
+        bool valid = false;
+        fruit::Vec3 at, normal;
+        ZoneEffect effect;
+        double reach = 0;
+    };
+    ZoneHover& zoneHover() { return zone_hover_; }
+    // Changes zone `edit` (an index into the edits): its width, what it reaches, whether supports stand in it.
+    void changeZone(int edit, double across, bool through, bool supports_too);
+    // Takes zone `edit` away (its row's Delete).
+    void deleteZone(int edit);
+    // "Place it anyway": the zone's bare spots are reviewed, not blocking.
+    void acceptZone(const AcceptedZone& zone);
+    // "Keep one tip of mine": a tip of yours on the surface nearest `where` (printer coordinates).
+    void keepTipNear(const fruit::Vec3& where);
+    // "Plan the tips around it": the tips planned again with the zones as they are.
+    void planAroundZones();
     // The tips as the view shows and picks them, which tip indices count in:
     // the supports' own, or, while the supports for a tip edit are being made,
     // the tips that edit gives, shown at once (editedTips). With the part
@@ -858,7 +885,7 @@ private:
     std::shared_ptr<const OrientSearch> pictures_for_;
     std::vector<unsigned> pictures_;  // options, then how it sits now
     bool supports_for_part_ = false;               // the Supports panel's switch: the selected part, not All parts
-    std::array<bool, 3> supports_sections_{true, true, true};  // the panel's sections open
+    std::array<bool, 4> supports_sections_{true, true, true, true};  // the panel's sections open
     SupportsView supports_view_ = SupportsView::Supports;
     bool problems_open_ = false;
     bool advanced_open_ = false;
@@ -902,6 +929,11 @@ private:
     TipTool tip_tool_ = TipTool::Select;
     int new_tip_class_ = 2;
     bool show_zones_ = true;
+    double zone_across_ = 3.0;
+    bool zone_through_ = false, zone_supports_too_ = true;
+    int zone_picked_ = -1;
+    ZoneHover zone_hover_;
+    bool force_replan_ = false;  // the next rebuildTips plans the tips again whatever the edits
     int dragging_tip_ = -1;
     MeasureState measure_;
     LaidNote laid_note_;
@@ -1041,6 +1073,9 @@ private:
     std::vector<Renderer::CapGroup> cut_cap_;
     int cut_key_ = 0;
     fruit::TriangleMesh detail_mesh_;  // the slots and holes no support went into (the Why view)
+    // No-tip zones on the model: yours (patches on a face, or a ball), and what the app keeps clear (drain holes).
+    fruit::TriangleMesh zone_mesh_, kept_mesh_;
+    std::vector<TipEdit> zone_mesh_edits_;  // the edits they were made from
     std::vector<fruit::TriangleMesh> tip_meshes_;      // one per tip kind
     int scene_key_ = 0;
     std::shared_ptr<const SupportResult> sliced_for_;  // last slicing started (it may have been cancelled)

@@ -83,6 +83,8 @@ struct PointGenResult {
     std::vector<Warning> warnings;
     PointGenStats stats;
     LayerAnalysis analysis;  // the layers the points were generated from
+    // Where the samples counted in stats.uncovered are (their surface points).
+    std::vector<Vec3> uncovered_at;
     // With cfg.on_plate: the points and warnings are the same for any
     // plate_hold_height that holds at least `held_layers_min` of the lowest
     // layers and at most `held_layers_max` (a layer is held when its
@@ -147,6 +149,9 @@ struct DropCheck {
     size_t samples = 0;       // surface samples that only dropped tips covered
     size_t short_layers = 0;  // (layer, part) pairs short of hold only without the dropped tips
     std::vector<Vec3> at;     // where those `tips` were, lowest first
+    // Each of those `samples`: where it is, and which of the `dropped` tips given (their index) covered it.
+    struct Lost { Vec3 at; int tip = -1; };
+    std::vector<Lost> lost;
     bool any() const { return samples > 0 || short_layers > 0; }
 };
 

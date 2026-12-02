@@ -637,6 +637,19 @@ std::vector<SupportProblem> problemsNow(const Document& doc, const SupportResult
     accepted.title = "Hollows you accepted";
     accepted.body = "Left as they are for this job, as you chose on the Hollow screen. Not counted as problems.";
     for (const SupportProblem& p : r.problems) {
+        if (p.code == "zone_bare") {
+            // A zone you placed anyway: still listed, but to review, not to fix.
+            SupportProblem q = p;
+            for (const AcceptedZone& a : doc.supports.accepted_zones)
+                if (a.part == p.zone_part && fruit::distance(a.at, p.zone_at) < 1e-6) {
+                    q.accepted = true;
+                    q.level = SupportProblem::Level::Review;
+                    q.body = "You placed it anyway. The spots it leaves with no tip are as it left them; the check "
+                             "stays here so you can still see them.";
+                }
+            out.push_back(std::move(q));
+            continue;
+        }
         if (p.hollows.empty()) {
             out.push_back(p);
             continue;
@@ -1205,6 +1218,19 @@ bool keepsOut(TipEdit::Kind k) {
     return k == TipEdit::Kind::Delete || k == TipEdit::Kind::Move || k == TipEdit::Kind::Zone;
 }
 
+// The no-tip zone an edit leaves, where its part is now (`t`, the part's frame). A drawn zone with a normal lies
+// on that face (the raw normal decides: a zero one is a ball, as older jobs' zones are, and unit() would turn it
+// into a facing-down one); the zones a deleted or moved tip leaves are balls.
+fruit::CosmeticSpec::Exclusion exclusionOf(const TipEdit& e, const fruit::Transform& t) {
+    fruit::CosmeticSpec::Exclusion z{t.apply(e.at), e.radius};
+    if (e.kind == TipEdit::Kind::Zone) {
+        z.supports_too = e.supports_too;
+        const fruit::Vec3 n = t.applyLinear(e.normal);
+        if (!e.through && fruit::norm(e.normal) > 0 && fruit::norm(n) > 0) z.normal = fruit::normalized(n);
+    }
+    return z;
+}
+
 // Where an edit's own tip is, if it makes one (model coordinates).
 std::optional<fruit::Vec3> yourTip(const TipEdit& e) {
     switch (e.kind) {
@@ -1219,6 +1245,85 @@ std::optional<fruit::Vec3> yourTip(const TipEdit& e) {
 }
 
 }  // namespace
+
+std::string JobZone::name() const {
+    switch (from) {
+        case From::Zone: return "Zone " + std::to_string(number);
+        case From::Deleted: return "Where you deleted a tip";
+        case From::Moved: return "Where you moved a tip from";
+        case From::Hole: return "A drain hole's mouth";
+    }
+    return "A zone";
+}
+
+std::vector<JobZone> zonesFor(const Document& doc, const std::vector<TipEdit>& edits,
+                              const std::shared_ptr<const HollowPlan>& hollow, int part) {
+    using K = TipEdit::Kind;
+    std::vector<JobZone> out;
+    const PartFrames frames = doc.frames();
+    int drawn = 0;
+    for (std::size_t i = 0; i < edits.size(); ++i) {
+        const TipEdit& e = edits[i];
+        const int number = e.kind == K::Zone ? ++drawn : 0;  // numbered in the list as given, on any part
+        if (!keepsOut(e.kind) || (part >= 0 && e.part != part)) continue;
+        const fruit::Transform* t = frames.find(e.part);
+        if (!t) continue;  // its part is not on the plate
+        JobZone z;
+        z.z = exclusionOf(e, *t);
+        z.from = e.kind == K::Zone ? JobZone::From::Zone : e.kind == K::Move ? JobZone::From::Moved : JobZone::From::Deleted;
+        z.edit = static_cast<int>(i);
+        z.part = e.part;
+        z.number = number;
+        out.push_back(z);
+    }
+    // Where a drain hole or a vent opens into a cavity: none goes in its mouth.
+    if (hollow)
+        for (std::size_t i = 0; i < hollow->holes.size() && i < hollow->placed.size(); ++i)
+            if (const fruit::Transform* t = frames.find(hollow->holes[i].part); t && hollow->placed[i].cavity >= 0) {
+                JobZone z;
+                z.z = {t->apply(hollow->holes[i].at), hollow->placed[i].radius + kHoleMouthMargin};
+                z.from = JobZone::From::Hole;
+                z.part = hollow->holes[i].part;
+                out.push_back(z);
+            }
+    return out;
+}
+
+ZoneEffect zoneEffect(const std::vector<fruit::SupportPoint>& shown, const fruit::Vec3& at, const fruit::Vec3& normal,
+                      double across, bool through, double reach) {
+    ZoneEffect fx;
+    const auto made = [&](double radius) {
+        fruit::CosmeticSpec::Exclusion z{at, radius};
+        if (!through && fruit::norm(normal) > 0) z.normal = fruit::normalized(normal);
+        return z;
+    };
+    // The tips inside a zone of this radius go; how near the nearest of the others is to the middle.
+    const auto nearestLeft = [&](double radius) {
+        const fruit::CosmeticSpec::Exclusion z = made(radius);
+        double nearest = -1;
+        for (const fruit::SupportPoint& p : shown)
+            if (!(p.category != fruit::PointCategory::Manual && fruit::inZone(z, p.pos, p.normal)) &&
+                (nearest < 0 || dist(p.pos, at) < nearest))
+                nearest = dist(p.pos, at);
+        return std::max(0.0, nearest);
+    };
+    const fruit::CosmeticSpec::Exclusion z = made(across / 2);
+    for (const fruit::SupportPoint& p : shown)
+        if (fruit::inZone(z, p.pos, p.normal)) {
+            if (p.category == fruit::PointCategory::Manual) ++fx.kept_yours;
+            else ++fx.takes, fx.islands += p.category == fruit::PointCategory::Island;
+        }
+    fx.middle_to_tip = nearestLeft(across / 2);
+    if (fx.middle_to_tip > reach) {
+        // Smaller, in steps of a quarter of a millimetre, until a tip it leaves is within reach of the middle.
+        for (double r = across / 2 - 0.25; r >= 0.5; r -= 0.25)
+            if (const double d = nearestLeft(r); d > 0 && d <= reach) {
+                fx.fit_across = 2 * r;
+                break;
+            }
+    }
+    return fx;
+}
 
 // ---- The parts' settings and rafts ----
 
@@ -1466,18 +1571,16 @@ SupportPlan planTipsAt(const Document& doc, const PlanOn& on, const SupportChoic
     for (const TipEdit& e : edits) {
         const fruit::Transform* t = frames.find(e.part);
         if (!t) continue;
-        if (keepsOut(e.kind)) cos.exclusions.push_back({t->apply(e.at), e.radius});
         if (const auto at = yourTip(e))
             po.manual.push_back(manualTip(t->apply(*at), unit(t->applyLinear(e.normal)), e.diameter));
     }
+    // The zones (a hole's mouth is one too), in the order the app lists them, so a warning can name its own.
+    for (const JobZone& z : zonesFor(doc, all_edits, hollow, on.part)) cos.exclusions.push_back(z.z);
     // Hollowed, drilled or filled on the Hollow screen: the tips are planned
     // on those layers, none goes in a hole's mouth, and none inside a hollow.
     if (hollow) {
         po.layers = on.layers;
         if (!hollow->filling()) po.hollows = &hollow->cavities().interior;  // their ceilings get no tips
-        for (std::size_t i = 0; i < hollow->holes.size(); ++i)
-            if (const fruit::Transform* t = frames.find(hollow->holes[i].part); t && hollow->placed[i].cavity >= 0)
-                cos.exclusions.push_back({t->apply(hollow->holes[i].at), hollow->placed[i].radius + kHoleMouthMargin});
     }
     po.relieve = true;  // each tip's own load too (rule 4): tips beside those that would carry too much
     // ...worked out with the supports those tips would get: one that stands on the model is short and stiff.
@@ -1687,11 +1790,12 @@ SupportResult finishWithEdits(const Document& doc, const SupportChoices& c, Supp
 }
 
 std::vector<fruit::SupportPoint> applyEdits(std::vector<fruit::SupportPoint> pts, const std::vector<TipEdit>& edits,
-                                            const PartFrames& frames) {
+                                            const PartFrames& frames, std::vector<RemovedTip>* removed) {
     using K = TipEdit::Kind;
     const auto planners = [](const fruit::SupportPoint& p) { return p.category != fruit::PointCategory::Manual; };
-    // The planner's tip the edit was made on: the nearest one where it was.
-    auto takeTip = [&](const fruit::Vec3& at) {
+    // The planner's tip the edit was made on: the nearest one where it was. A deleted or moved one is a tip
+    // taken away (what it held may be left with none); a resized or pinned one is put back as yours.
+    auto takeTip = [&](const fruit::Vec3& at, std::size_t edit, bool lost) {
         auto best = pts.end();
         double best_d = kMatch;
         for (auto it = pts.begin(); it != pts.end(); ++it)
@@ -1699,21 +1803,31 @@ std::vector<fruit::SupportPoint> applyEdits(std::vector<fruit::SupportPoint> pts
                 best_d = dist(it->pos, at);
                 best = it;
             }
-        if (best != pts.end()) pts.erase(best);
+        if (best == pts.end()) return;
+        if (removed && lost) removed->push_back({*best, edit});
+        pts.erase(best);
     };
-    // The planner's tips inside a zone (the planner's own test: within the radius).
-    auto keepOut = [&](const fruit::Vec3& at, double r) {
-        std::erase_if(pts, [&](const fruit::SupportPoint& p) { return planners(p) && dist(p.pos, at) <= r; });
+    // The planner's tips inside a zone (the planner's own test: inZone).
+    auto keepOut = [&](const fruit::CosmeticSpec::Exclusion& z, std::size_t edit) {
+        for (auto it = pts.begin(); it != pts.end();)
+            if (planners(*it) && fruit::inZone(z, it->pos, it->normal)) {
+                if (removed) removed->push_back({*it, edit});
+                it = pts.erase(it);
+            } else {
+                ++it;
+            }
     };
     std::vector<fruit::SupportPoint> yours;
-    for (const TipEdit& e : edits) {
+    for (std::size_t i = 0; i < edits.size(); ++i) {
+        const TipEdit& e = edits[i];
         const fruit::Transform* tp = frames.find(e.part);
         if (!tp) continue;  // its part is not on the plate
         const fruit::Transform& t = *tp;
         const fruit::Vec3 at = t.apply(e.at);
         const fruit::Vec3 n = unit(t.applyLinear(e.normal));
-        if (e.kind == K::Move || e.kind == K::Delete || e.kind == K::Resize || e.kind == K::Pin) takeTip(at);
-        if (keepsOut(e.kind)) keepOut(at, e.radius);
+        if (e.kind == K::Move || e.kind == K::Delete || e.kind == K::Resize || e.kind == K::Pin)
+            takeTip(at, i, e.kind == K::Move || e.kind == K::Delete);
+        if (keepsOut(e.kind)) keepOut(exclusionOf(e, t), i);
         if (const auto mine = yourTip(e)) yours.push_back(manualTip(t.apply(*mine), n, e.diameter));
     }
     pts.insert(pts.end(), yours.begin(), yours.end());
@@ -1750,11 +1864,16 @@ EditedTips editedTips(const Document& doc, const SupportResult& made, const std:
 }
 
 bool planStillFits(const std::vector<TipEdit>& plan_edits, const std::vector<TipEdit>& edits) {
+    // Whether supports stand in a zone is for the tree, not the tips: changing it plans nothing again.
+    const auto same = [](TipEdit a, TipEdit b) {
+        a.supports_too = b.supports_too = true;
+        return a == b;
+    };
     std::vector<bool> used(edits.size(), false);
     for (const TipEdit& p : plan_edits) {
         bool found = false;
         for (std::size_t i = 0; i < edits.size() && !found; ++i)
-            if (!used[i] && edits[i] == p) used[i] = found = true;
+            if (!used[i] && same(edits[i], p)) used[i] = found = true;
         if (!found) return false;
     }
     return true;
@@ -1894,7 +2013,9 @@ std::pair<std::string, std::string> describeEdit(const TipEdit& e, const PartFra
         case K::Delete: return {"Deleted a tip", fmt("Leaves a %.1f mm no-tip zone, %.1f mm up", 2 * e.radius, z)};
         case K::Resize: return {"Resized a tip", fmt("Now %.1f mm, %.1f mm up", e.diameter, z)};
         case K::Pin: return {"Pinned a tip", fmt("Kept when supports are remade, %.1f mm up", z)};
-        case K::Zone: return {"No-tip zone", fmt("%.1f mm across, %.1f mm up", 2 * e.radius, z)};
+        case K::Zone:
+            return {"No-tip zone", fmt("%.1f mm across, %.1f mm up", 2 * e.radius, z) +
+                                       (e.through ? std::string(", through the part") : std::string())};
     }
     return {"", ""};
 }
@@ -1948,6 +2069,19 @@ int pickTip(const std::vector<fruit::SupportPoint>& tips,
 
 namespace {
 
+// The same zones, exactly.
+bool sameZones(const std::vector<fruit::CosmeticSpec::Exclusion>& a, const std::vector<fruit::CosmeticSpec::Exclusion>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const fruit::CosmeticSpec::Exclusion &p = a[i], &q = b[i];
+        if (p.center.x != q.center.x || p.center.y != q.center.y || p.center.z != q.center.z || p.radius != q.radius ||
+            p.normal.x != q.normal.x || p.normal.y != q.normal.y || p.normal.z != q.normal.z ||
+            p.supports_too != q.supports_too)
+            return false;
+    }
+    return true;
+}
+
 // The same tips, exactly: every field the tree reads, and the rest.
 bool samePoints(const std::vector<fruit::SupportPoint>& a, const std::vector<fruit::SupportPoint>& b) {
     if (a.size() != b.size()) return false;
@@ -1971,6 +2105,9 @@ struct Making {
     fruit::TreeConfig tc;
     SupportPlan plan;                         // the planner's tips, before hand edits
     std::vector<fruit::SupportPoint> points;  // with them
+    std::vector<RemovedTip> removed;          // the planner's tips a zone, a delete or a move took away; `edit` is
+                                              // an index into the job's edits
+    std::vector<std::size_t> edit_of;         // this part's edits (editsOn): their places in the job's edits
     fruit::SupportTree tree;
     int raft = -1;  // index into the rafts (-1: on the plate)
     PlanOn on;
@@ -2074,9 +2211,23 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
         footGapFor(doc, m.tc);
         if (auto it = plans.find(m.id); it != plans.end()) m.plan = std::move(it->second);
         m.on = planOn(doc, i, m.plan.hollow);
-        m.points = applyEdits(m.plan.points, editsOn(edits, m.on.part), frames);
+        for (std::size_t k = 0; k < edits.size(); ++k)
+            if (m.on.part < 0 || edits[k].part == m.on.part) m.edit_of.push_back(k);
         if (!r.hollow) r.hollow = m.plan.hollow;
     }
+    // The no-tip zones of the whole job: the tree is built on all of it, so each part's tree keeps its supports
+    // out of every part's zones.
+    const std::vector<JobZone> job_zones = zonesFor(doc, edits, r.hollow, -1);
+    auto tree_zones = std::make_shared<std::vector<fruit::CosmeticSpec::Exclusion>>();
+    for (const JobZone& z : job_zones) tree_zones->push_back(z.z);
+    for (Making& m : made) m.tc.zones = tree_zones;
+    // A part's tips: the planner's with the hand edits applied (and which of its own they took away).
+    const auto tipsOf = [&](Making& m) {
+        m.removed.clear();
+        m.points = applyEdits(m.plan.points, editsOn(edits, m.on.part), frames, &m.removed);
+        for (RemovedTip& t : m.removed) t.edit = m.edit_of[t.edit];  // in the job's edits
+    };
+    for (Making& m : made) tipsOf(m);
 
     // The trees (their stretch of the bar: kDetailsAt to kTreesAt).
     const double min_raft =
@@ -2084,8 +2235,9 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
     // `keep`: the part's tree as last built, used again if its tips and raft are as they were then, and kept.
     // True when the tree is the one kept.
     const auto build = [&](Making& m, const fruit::JobControl& c, RebuildCache::Tree* keep) {
-        m.points = applyEdits(m.plan.points, editsOn(edits, m.on.part), frames);
-        if (keep && keep->made && keep->raft_thickness == m.tc.raft_thickness && samePoints(keep->from, m.points)) {
+        tipsOf(m);
+        if (keep && keep->made && keep->raft_thickness == m.tc.raft_thickness && samePoints(keep->from, m.points) &&
+            sameZones(keep->zones, *tree_zones)) {
             m.tree = keep->tree;
             m.points = keep->built;
             return true;
@@ -2104,6 +2256,7 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
             }
         if (keep) {
             keep->from = from;
+            keep->zones = *tree_zones;
             keep->made = true;
             keep->raft_thickness = m.tc.raft_thickness;
             keep->tree = m.tree;
@@ -2239,6 +2392,7 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
                 resolve(doc.parts()[i].placement(), m.c, m.cfg, m.tc);
                 footGapFor(doc, m.tc);
                 m.tc.details = r.details;
+                m.tc.zones = tree_zones;
                 m.cfg.plate_hold_height = modelInBottomLayers(doc);
                 if (std::abs(std::max(m.tc.raft_thickness, min_raft) - m.tree.raft_top) > 1e-9) {
                     build(m, ctl.silent(), nullptr);
@@ -2422,6 +2576,11 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
         std::vector<fruit::TiedTip> tied;
         fruit::DropCheck drops;
         std::size_t short_from_raft = 0;
+        // Tips a zone, a delete or a move took away (by `zone_edit`: the edit), against the tips that got a
+        // support: what only they held, in `zone_drops`.
+        std::vector<fruit::SupportPoint> zone_built, zone_dropped;
+        std::vector<std::size_t> zone_edit;
+        fruit::DropCheck zone_drops;
     };
     std::vector<PartCheck> checks(n);
     for (std::size_t i = 0; i < n; ++i) {
@@ -2446,11 +2605,20 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
             }
         }
         fruit::splitByFooting(m.tree, m.points, pc.from_raft, pc.tied);
+        if (!m.removed.empty()) {
+            pc.zone_built = m.tree.dropped_points > 0 ? pc.built : m.points;
+            for (const RemovedTip& t : m.removed) {
+                pc.zone_dropped.push_back(t.tip);
+                pc.zone_edit.push_back(t.edit);
+            }
+        }
     }
     const double pixel = doc.printer.pixelX() * doc.printer.pixelY();
     // With no raft, what starts inside the bottom layers stands on the plate, as the planner has it.
     const double plate_holds = !on_plate.empty() ? made.front().cfg.plate_hold_height : 0.0;
-    const std::size_t tasks = 2 * n + 1;
+    // The tips' checks (what the tree dropped, what stands on the model, what a zone took away) are a task each
+    // for each part, then the check of the whole print.
+    const std::size_t tasks = 3 * n + 1;
     // A part's tree as kept: what it holds was checked then.
     const auto kept = [&](std::size_t i) { return usable[i] && keep[i]->checked; };
     // Their stretch of the bar together, each by the work it asks for: a check of a part's tips is about a planning
@@ -2462,8 +2630,9 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
         const double pass = layerCrossings(*made[i].on.mesh);
         if (!kept(i) && made[i].tree.dropped_points > 0) work[i] = pass;
         if (!kept(i) && !checks[i].tied.empty()) work[n + i] = pass;
+        if (!kept(i) && !checks[i].zone_dropped.empty()) work[2 * n + i] = pass;
     }
-    work[2 * n] = 0.1 * layerCrossings(r.mesh);
+    work[3 * n] = 0.1 * layerCrossings(r.mesh);
     const std::vector<fruit::JobControl> each = ctl.sub(kMeshesAt, 1.0, "check").shares(work);
     fruit::parallelFor(tasks, static_cast<unsigned>(std::min<std::size_t>(tasks, 8)), [&](std::size_t which) {
         if (which < n) {
@@ -2479,6 +2648,12 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
             else if (!pc.tied.empty())
                 pc.short_from_raft =
                     fruit::layersShortOfRaftHold(*m.on.mesh, m.cfg, pc.from_raft, pc.tied, pc.po, each[which]);
+        } else if (which < 3 * n) {
+            const Making& m = made[which - 2 * n];
+            PartCheck& pc = checks[which - 2 * n];
+            if (kept(which - 2 * n)) pc.zone_drops = keep[which - 2 * n]->zone_drops;
+            else if (!pc.zone_dropped.empty())
+                pc.zone_drops = fruit::checkDroppedTips(*m.on.mesh, m.cfg, pc.zone_built, pc.zone_dropped, pc.po, each[which]);
         } else if (r.hollow) {
             // The hollowed model's own layers with the supports': nothing floats.
             const fruit::LayerStack print = fruit::unionLayers(
@@ -2495,6 +2670,7 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
         if (usable[i] && !keep[i]->checked) {
             keep[i]->drops = checks[i].drops;
             keep[i]->short_from_raft = checks[i].short_from_raft;
+            keep[i]->zone_drops = checks[i].zone_drops;
             keep[i]->checked = true;
         }
     fruit::DropCheck drops;
@@ -2588,8 +2764,121 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
 
     // Problems, grouped by kind.
     std::map<std::string, SupportProblem> by_code;
-    for (const Making& m : made) addWarnings(m.plan.warnings, by_code);
-    for (const Making& m : made) addWarnings(m.tree.warnings, by_code);
+    // No-tip zones: what each leaves bare, where a part starts in mid-air inside one, and supports that stand
+    // in one. Each is a card of its own, naming the zone, found again by its edit.
+    {
+        const auto zoneNear = [&](const fruit::Vec3& p) -> const JobZone* {
+            const JobZone* best = nullptr;
+            double best_d = 4.0;  // mm beyond its edge: the reach of a tip
+            for (const JobZone& z : job_zones) {
+                const double d = dist(p, z.z.center) - z.z.radius;
+                if (d <= best_d) best_d = d, best = &z;
+            }
+            return best;
+        };
+        const auto zoneProblem = [&](const char* code, const JobZone* z, const fruit::Vec3& where, std::size_t count) {
+            const std::string name = z ? z->name() : "A no-tip zone";
+            SupportProblem& p = by_code[std::string(code) + "#" + (z ? std::to_string(z->edit) + "/" + std::to_string(z->part) + "/" + name : "?")];
+            if (p.count == 0) {
+                p.code = code;
+                p.zone = name;
+                p.has_where = true;
+                p.where = where;
+                if (z) {
+                    p.zone_edit = z->edit;
+                    p.zone_part = z->part;
+                    if (z->edit >= 0 && static_cast<std::size_t>(z->edit) < edits.size()) p.zone_at = edits[static_cast<std::size_t>(z->edit)].at;
+                }
+                if (std::string(code) == "zone_bare") {
+                    p.level = SupportProblem::Level::Blocks;
+                    p.title = name + " leaves spots with no tip";
+                    p.body = "No tip is close enough to hold what the tips it took away held, so that face could sag or "
+                             "tear there. Plan the tips around it, make it smaller, keep a tip of yours inside it, or "
+                             "place it anyway.";
+                } else if (std::string(code) == "island_in_zone") {
+                    p.level = SupportProblem::Level::Blocks;
+                    p.title = "A part starts in mid-air inside " + std::string(z ? name : "a no-tip zone");
+                    p.body = "It needs a tip where it starts, and the zone covers that spot, so its first layers have "
+                             "nothing to hold on to. A tip of yours there wins over the zone.";
+                } else {
+                    p.level = SupportProblem::Level::Review;
+                    p.title = "A support stands in " + std::string(z ? name : "a no-tip zone");
+                    p.body = "It found no other spot on the model to stand on, nor a way down to the raft, so it leaves a "
+                             "small mark inside the zone.";
+                }
+            }
+            p.count += count;
+        };
+        // Bare spots the planner found planning around zones (each says whose, by its centre and radius).
+        for (const Making& m : made)
+            for (const fruit::Warning& w : m.plan.warnings) {
+                if (w.code == "uncovered" && w.values.count("zone_x")) {
+                    const fruit::Vec3 c{w.values.at("zone_x"), w.values.at("zone_y"), w.values.at("zone_z")};
+                    const JobZone* hit = nullptr;
+                    for (const JobZone& z : job_zones)
+                        if (dist(z.z.center, c) < 1e-6 && std::abs(z.z.radius - w.values.at("zone_r")) < 1e-6) hit = &z;
+                    if (!hit) hit = zoneNear(w.where);
+                    zoneProblem("zone_bare", hit, w.where, static_cast<std::size_t>(w.values.count("samples") ? w.values.at("samples") : 1));
+                } else if (w.code == "island_in_zone") {
+                    zoneProblem("island_in_zone", zoneNear(w.where), w.where, 1);
+                }
+            }
+        // What the tips a zone took away left bare, and the parts they left starting in mid-air.
+        for (std::size_t i = 0; i < n; ++i) {
+            const Making& m = made[i];
+            const PartCheck& pc = checks[i];
+            const JobZone* none = nullptr;
+            for (const fruit::DropCheck::Lost& l : pc.zone_drops.lost) {
+                const std::size_t edit = pc.zone_edit[static_cast<std::size_t>(l.tip)];
+                const JobZone* z = none;
+                for (const JobZone& jz : job_zones)
+                    if (static_cast<std::size_t>(jz.edit) == edit && jz.edit >= 0) z = &jz;
+                zoneProblem("zone_bare", z, l.at, 1);
+            }
+            for (const RemovedTip& t : m.removed)
+                if (t.tip.category == fruit::PointCategory::Island) {
+                    const JobZone* z = none;
+                    for (const JobZone& jz : job_zones)
+                        if (static_cast<std::size_t>(jz.edit) == t.edit && jz.edit >= 0) z = &jz;
+                    zoneProblem("island_in_zone", z, t.tip.pos, 1);
+                }
+            for (const fruit::Warning& w : m.tree.warnings)
+                if (w.code == "support_in_zone") zoneProblem("support_in_zone", zoneNear(w.where), w.where, 1);
+        }
+        // How small each zone could be and leave no spot bare, across: just short of the farthest of its tips that is
+        // within a tip's reach of its middle (that one stays, and holds the middle); else just short of the nearest
+        // bare spot. An estimate: it is checked again once it is made.
+        for (auto& [key, p] : by_code) {
+            if (p.code != "zone_bare" || p.zone_edit < 0) continue;
+            fruit::Vec3 centre{};
+            for (const JobZone& jz : job_zones)
+                if (jz.edit == p.zone_edit) centre = jz.z.center;
+            const double reach = made.empty() ? 3.0 : made.front().cfg.coverage.maxRadius();
+            double farthest = 0, nearest = 1e9;
+            for (const Making& m : made)
+                for (const RemovedTip& t : m.removed)
+                    if (static_cast<int>(t.edit) == p.zone_edit)
+                        if (const double d = dist(t.tip.pos, centre); d <= reach) farthest = std::max(farthest, d);
+            for (std::size_t i = 0; i < n; ++i)
+                for (const fruit::DropCheck::Lost& l : checks[i].zone_drops.lost)
+                    if (static_cast<int>(checks[i].zone_edit[static_cast<std::size_t>(l.tip)]) == p.zone_edit)
+                        nearest = std::min(nearest, dist(l.at, centre));
+            if (farthest > 0.7) p.fit_mm = 2 * (farthest - 0.1);
+            else if (nearest < 1e8 && nearest > 0.6) p.fit_mm = 2 * (nearest - 0.1);
+        }
+    }
+    for (const Making& m : made) {
+        std::vector<fruit::Warning> rest;
+        for (const fruit::Warning& w : m.plan.warnings)
+            if (!(w.code == "island_in_zone" || (w.code == "uncovered" && w.values.count("zone_x")))) rest.push_back(w);
+        addWarnings(rest, by_code);
+    }
+    for (const Making& m : made) {
+        std::vector<fruit::Warning> rest;
+        for (const fruit::Warning& w : m.tree.warnings)
+            if (w.code != "support_in_zone") rest.push_back(w);
+        addWarnings(rest, by_code);
+    }
     if (!v.floating.empty()) {
         SupportProblem fp;
         fp.level = SupportProblem::Level::Blocks;
@@ -2601,6 +2890,11 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
         fp.where = {v.floating[0].at.x, v.floating[0].at.y, v.floating[0].z};
         fp.engine = fmt("first at layer %.0f (z %.2f mm)", v.floating[0].layer, v.floating[0].z);
         by_code["floating"] = fp;
+        // Each one a no-tip zone explains has a card of its own that says so.
+        std::size_t explained = 0;
+        for (const auto& [key, q] : by_code)
+            if (q.code == "island_in_zone") explained += q.count;
+        if (explained >= v.floating.size()) by_code.erase("floating");
     }
     if (drops.tips > 0) {
         SupportProblem u;
@@ -2716,6 +3010,36 @@ std::string tipWhy(const fruit::SupportPoint& p) {
 std::string tipNumbers(const fruit::SupportPoint& p, const fruit::SupportConfig& cfg, const fruit::TreeConfig& tc) {
     return fmt("Contact depth %.2f mm · holds %.1f mm² of layer", fruit::tipPenetration(p.tip_diameter, tc),
                cfg.capacity.capacity(p.tip_diameter));
+}
+
+}  // namespace gui
+
+namespace gui {
+
+std::optional<SupportCheck> zonesCheck(const Document& doc, const SupportResult& r) {
+    const std::vector<JobZone> zones = zonesFor(doc, r.edits, r.hollow, -1);
+    if (zones.empty()) return std::nullopt;
+    std::size_t yours = 0, auto_kept = 0;
+    for (const JobZone& z : zones) (z.from == JobZone::From::Hole ? auto_kept : yours)++;
+    std::size_t bare = 0, mid_air = 0, standing = 0;
+    for (const SupportProblem& p : problemsNow(doc, r)) {
+        if (p.code == "zone_bare" && !p.accepted) bare += p.count;
+        else if (p.code == "island_in_zone") mid_air += p.count;
+        else if (p.code == "support_in_zone") standing += p.count;
+    }
+    SupportCheck c;
+    c.title = "No-tip zones kept";
+    c.ok = bare + mid_air + standing == 0;
+    if (c.ok) {
+        c.detail = strf("%zu %s. No tip, and no support standing on the model, inside any of them", yours,
+                        yours == 1 ? "zone" : "zones");
+        if (auto_kept) c.detail += strf("; %zu drain hole %s kept clear too", auto_kept, auto_kept == 1 ? "mouth" : "mouths");
+    } else {
+        if (bare) c.detail = strf("%zu spots no tip is left to hold", bare);
+        if (mid_air) c.detail += (c.detail.empty() ? "" : "; ") + strf("%zu parts start in mid-air inside one", mid_air);
+        if (standing) c.detail += (c.detail.empty() ? "" : "; ") + strf("%zu supports stand in one", standing);
+    }
+    return c;
 }
 
 }  // namespace gui

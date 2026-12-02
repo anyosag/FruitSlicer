@@ -1522,6 +1522,24 @@ int Script::run(App& app, const std::string& shot_dir, const std::function<std::
             app.editTips(step["edit_tips"].get<bool>());
             continue;
         }
+        if (step.contains("zone")) {
+            // The Zone tool's controls: {"across": mm, "through": bool, "supports_too": bool}, any of them.
+            const auto& z = step["zone"];
+            if (z.contains("across")) app.zoneAcross() = std::clamp(z["across"].get<double>(), 1.0, 12.0);
+            if (z.contains("through")) app.zoneThrough() = z["through"].get<bool>();
+            if (z.contains("supports_too")) app.zoneSupportsToo() = z["supports_too"].get<bool>();
+            continue;
+        }
+        if (step.contains("zones_shown")) {
+            app.showZones() = step["zones_shown"].get<bool>();
+            continue;
+        }
+        if (step.contains("zone_pick")) {
+            // The nth edit (0-based) is the zone picked: its ring and size dot, and the Zone tool's controls for it.
+            app.pickedZone() = step["zone_pick"].get<int>();
+            if (app.pickedZone() >= 0) app.tipTool() = App::TipTool::Zone;
+            continue;
+        }
         if (step.contains("tip_tool")) {
             const std::string t = step["tip_tool"].get<std::string>();
             app.tipTool() = t == "add" ? App::TipTool::Add : t == "zone" ? App::TipTool::Zone : App::TipTool::Select;
@@ -1541,7 +1559,7 @@ int Script::run(App& app, const std::string& shot_dir, const std::function<std::
             if (!app.pickModel({p.x + a[1].get<double>(), p.y + a[2].get<double>(), -10}, {0, 0, 1}, &pos, &n))
                 throw std::runtime_error(std::string(key) + ": nothing above that point");
             if (std::string(key) == "tip_add_near") app.addTipAt(pos, n);
-            else if (std::string(key) == "tip_zone_near") app.addZoneAt(pos);
+            else if (std::string(key) == "tip_zone_near") app.addZoneAt(pos, n);
             else app.moveTip(i, pos, n);
             continue;
         }

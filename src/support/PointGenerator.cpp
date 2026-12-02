@@ -68,6 +68,7 @@ struct Tip {
     // Checking: its support stands on the model, on part `foot_part` (-1: unknown).
     bool tied = false;
     int foot_part = -1;
+    int src = -1;  // Checking: a dropped tip's place in the list it came in
 };
 
 // Hash grid over XY. Iteration order is deterministic (cells in fixed order,
@@ -514,7 +515,7 @@ int Generator::makeSample(const Vec2& xy, int layer, int part, bool island, bool
     s.spot = sp.pos;
     s.spot_normal = sp.normal;
     s.tip_class = sp.cls;
-    s.excluded = costf_.excluded(s.pos) || costf_.excluded(s.spot);
+    s.excluded = costf_.excluded(s.pos, s.normal) || costf_.excluded(s.spot, s.spot_normal);
     s.cost = costf_.cost(s.spot, s.spot_normal, cfg_.tip_classes[s.tip_class].diameter / 2);
     const int id = static_cast<int>(samples_.size());
     samples_.push_back(s);
@@ -796,6 +797,35 @@ void Generator::processIsland(int part, std::vector<int>& layer_samples,
         return toVec(P.shape.contour.front());
     };
 
+    // Where a tip for this island goes: at `want` on its first layer or, where a no-tip zone covers that, the
+    // nearest point of the first layer outside every zone. False when a zone covers all of it.
+    auto islandSpot = [&](const Vec2& want, Vec3& pos, Vec3& n) {
+        project(want, layers().layerBottom(L), pos, n);
+        if (!costf_.excluded(pos, n)) return true;
+        double best = 1e18;
+        bool found = false;
+        for (double y = P.box.min.y; y <= P.box.max.y; y += 0.25)
+            for (double x = P.box.min.x; x <= P.box.max.x; x += 0.25) {
+                const Vec2 q{x, y};
+                const double d = distance(q, want);
+                if (d >= best || !P.shape.contains(q)) continue;
+                Vec3 p2, n2;
+                project(q, layers().layerBottom(L), p2, n2);
+                if (costf_.excluded(p2, n2)) continue;
+                best = d;
+                pos = p2;
+                n = n2;
+                found = true;
+            }
+        return found;
+    };
+    auto inZoneWarning = [&](const Vec3& where) {
+        warn("island_in_zone",
+             "a part starts in mid-air inside a no-tip zone: no tip can go where it starts, so its first layers have "
+             "nothing to hold on to",
+             L, where);
+    };
+
     // Checking: the island has the tips it was given; the validator's
     // floating-island check reports one left without.
     if (check_ && length <= cfg_.island_two_tip_length) return;
@@ -809,21 +839,35 @@ void Generator::processIsland(int part, std::vector<int>& layer_samples,
                 const ClosestPoint cp = tree_.closest(pos);
                 n = cp.face >= 0 ? mesh_.faceNormal(cp.face) : Vec3{0, 0, -1};
             }
+            if (costf_.excluded(pos, n) && !islandSpot(pos.xy(), pos, n)) {
+                inZoneWarning(pos);
+                return;
+            }
         } else {
             Vec2 ctr{};
             for (const auto& q : pts) ctr += q;
             ctr = insideOrNear(ctr / static_cast<double>(std::max<size_t>(1, pts.size())));
-            project(ctr, layers().layerBottom(L), pos, n);
+            if (!islandSpot(ctr, pos, n)) {
+                inZoneWarning(pos);
+                return;
+            }
         }
         addTipAt(pos, n, L, part, cls, PointCategory::Island, true);
         return;
     }
     if (length <= cfg_.island_two_tip_length) {
         const int cls = classFor(std::max(0.45 * width, cfg_.tip_classes.front().diameter), cfg_.minima_tip);
+        std::vector<Vec3> put;
         for (double f : {0.25, 0.75}) {
             const Vec2 q = insideOrNear(ea + (eb - ea) * f);
             Vec3 pos, n;
-            project(q, layers().layerBottom(L), pos, n);
+            if (!islandSpot(q, pos, n)) {
+                if (put.empty() && f > 0.5) inZoneWarning(pos);
+                continue;
+            }
+            // Both moved to the same place: one tip.
+            if (!put.empty() && distance(put.front(), pos) < 0.3) continue;
+            put.push_back(pos);
             addTipAt(pos, n, L, part, cls, PointCategory::Island, true);
         }
         return;
@@ -1304,7 +1348,7 @@ void Generator::moveToCorner(int sample, const std::vector<int>& holds) {
     if (dot(n, s.spot_normal) < 0.8) return;
     const Spot sp = tipSpot(cp.point, n, s.tip_class);
     const double rr = cfg_.tip_classes[static_cast<size_t>(sp.cls)].diameter / 2;
-    if (sp.cls != s.tip_class || costf_.excluded(sp.pos) || !costf_.inCorner(sp.pos, sp.normal, rr) ||
+    if (sp.cls != s.tip_class || costf_.excluded(sp.pos, sp.normal) || !costf_.inCorner(sp.pos, sp.normal, rr) ||
         costf_.nearEdge(sp.pos, rr))
         return;
     Tip t;
@@ -1402,7 +1446,20 @@ void Generator::enforceIslandMinimum(int part, const std::vector<int>& island_sa
                 if (tips_[ti].part == part && !tips_[ti].removed) d = std::min(d, distance(tips_[ti].pos.xy(), s.pos.xy()));
             if (d / s.cost > best_d) { best_d = d / s.cost; best = si; }
         }
-        if (best < 0) break;
+        if (best < 0) {
+            // Nowhere left: if a zone is why, say so (a tip of yours there would win over it).
+            for (int si : island_samples) {
+                const Sample& s = samples_[si];
+                if (s.tip < 0 && s.excluded) {
+                    warn("island_in_zone",
+                         "a part starts in mid-air inside a no-tip zone: it has fewer tips than it needs because the "
+                         "zone covers the rest of where it starts",
+                         s.layer, s.pos);
+                    break;
+                }
+            }
+            break;
+        }
         addTip(best, PointCategory::Island, true);
     }
 }
@@ -1511,7 +1568,7 @@ void Generator::stabilize(int layer) {
         if (best_part < 0) continue;
         Vec3 pos, n;
         project(best_pt, z + layers().layer_height / 2, pos, n);
-        if (costf_.excluded(pos)) continue;
+        if (costf_.excluded(pos, n)) continue;
         addTipAt(pos, n, layer, best_part, cfg_.edge_tip, PointCategory::Stabilization, true);
         C.last_stab_z = z;
     }
@@ -1674,6 +1731,7 @@ PointGenResult Generator::run() {
                 t.diameter = d.tip_diameter;
                 t.cat = d.category;
                 t.thickness = localThickness(tree_, d.pos, d.normal, 100.0);
+                t.src = di;
                 dropped_grid_.insert(static_cast<int>(dropped_.size()), d.pos.xy());
                 dropped_.push_back(t);
             }
@@ -1858,7 +1916,10 @@ void Generator::finalize() {
     relieve();
 
     for (size_t si = 0; si < samples_.size(); ++si)
-        if (samples_[si].needs_cover && cover_count[si] == 0) ++st.uncovered;
+        if (samples_[si].needs_cover && cover_count[si] == 0) {
+            ++st.uncovered;
+            result_.uncovered_at.push_back(samples_[si].pos);
+        }
     for (double s : slack)
         if (s < -1e-9) ++st.capacity_deficits;
     st.tiny_islands_skipped = skipped_islands_.size();
@@ -1931,9 +1992,37 @@ void Generator::finalize() {
              {first.box.center().x, first.box.center().y, layers().layerBottom(first.layer)});
     }
     if (st.uncovered > 0) {
-        std::ostringstream m;
-        m << st.uncovered << " surface samples have no covering tip (inside exclusion zones or unreachable)";
-        warn("uncovered", m.str(), -1, {});
+        // Each no-tip zone's own (the samples within its reach), then what no zone explains. A zone's warning says
+        // which by its centre and radius, so the app can name it however the zones are listed.
+        const auto& zones = opts_.cosmetic ? opts_.cosmetic->exclusions : std::vector<CosmeticSpec::Exclusion>{};
+        const double reach = cfg_.coverage.maxRadius();
+        std::vector<size_t> count(zones.size() + 1, 0);
+        std::vector<Vec3> first(zones.size() + 1);
+        for (const Vec3& at : result_.uncovered_at) {
+            size_t zi = zones.size();
+            double best = reach;
+            for (size_t k = 0; k < zones.size(); ++k) {
+                const double d = distance(at, zones[k].center) - zones[k].radius;
+                if (d <= best) best = d, zi = k;
+            }
+            if (count[zi]++ == 0) first[zi] = at;
+        }
+        for (size_t k = 0; k <= zones.size(); ++k) {
+            if (count[k] == 0) continue;
+            std::ostringstream m;
+            m << count[k] << " surface samples have no covering tip";
+            if (k < zones.size()) m << " (a no-tip zone covers where the tips for them would go)";
+            else m << " (unreachable)";
+            Warning w{"uncovered", m.str(), -1, first[k], {}};
+            w.values["samples"] = static_cast<double>(count[k]);
+            if (k < zones.size()) {
+                w.values["zone_x"] = zones[k].center.x;
+                w.values["zone_y"] = zones[k].center.y;
+                w.values["zone_z"] = zones[k].center.z;
+                w.values["zone_r"] = zones[k].radius;
+            }
+            result_.warnings.push_back(std::move(w));
+        }
     }
 
     for (const Tip& t : tips_)
@@ -2138,13 +2227,16 @@ void Generator::checkDropped(const std::vector<int>& cover_count) {
         const Sample& s = samples_[si];
         if (!s.needs_cover || cover_count[si] > 0) continue;
         bool only_dropped = false;
+        int first = -1;
         dropped_grid_.query(s.pos.xy(), cfg_.coverage.maxRadius(), [&](int di) {
             if (covers(dropped_[di], s)) {
                 lost[di] = 1;
                 only_dropped = true;
+                if (first < 0 || dropped_[di].src < dropped_[first].src) first = di;
             }
         });
         drop_check_.samples += only_dropped;
+        if (only_dropped) drop_check_.lost.push_back({s.pos, dropped_[first].src});
     }
     std::vector<int> order;
     for (size_t di = 0; di < dropped_.size(); ++di)
