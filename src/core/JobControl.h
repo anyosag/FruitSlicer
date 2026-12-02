@@ -8,6 +8,7 @@
 // cancel flag and one progress sink. `sub(begin, end)` returns a child whose
 // fractions 0..1 land in [begin, end] of its parent, so nested steps report
 // a single overall fraction; the fraction the sink sees never goes down.
+// Work that runs side by side reports through shares(), not sub().
 
 #include <atomic>
 #include <functional>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace fruit {
 
@@ -56,18 +58,37 @@ public:
     // reported as "label|stage" (after this control's own labels, so
     // "outer|inner|stage"). An empty label adds nothing.
     JobControl sub(double begin, double end, std::string_view label) const;
-    // Child sharing the cancel flag but reporting nothing (for work running in
-    // parallel, where interleaved fractions would be meaningless).
+    // Child sharing the cancel flag but reporting nothing.
     JobControl silent() const;
+    // For work that runs side by side: one child per piece, each reporting its
+    // own 0..1, and this control reports how far they have got together (each
+    // piece counting its weight; equal pieces when no weights are given).
+    // Children from sub() would not do: the bar would follow whichever piece
+    // has got furthest, and then wait at its end for the others. A piece that
+    // has nothing to do reports 1. Stages and labels go through as reported.
+    std::vector<JobControl> shares(std::size_t n) const;
+    std::vector<JobControl> shares(const std::vector<double>& weights) const;
 
 private:
     struct Shared;
-    JobControl(std::shared_ptr<Shared> s, double begin, double end, bool silent, std::string labels = {})
-        : s_(std::move(s)), begin_(begin), end_(end), silent_(silent), labels_(std::move(labels)) {}
+    struct Group;
+    JobControl(std::shared_ptr<Shared> s, double begin, double end, bool silent, std::string labels = {},
+               std::shared_ptr<Group> group = {}, std::size_t share = 0)
+        : s_(std::move(s)),
+          begin_(begin),
+          end_(end),
+          silent_(silent),
+          labels_(std::move(labels)),
+          group_(std::move(group)),
+          share_(share) {}
     std::shared_ptr<Shared> s_;
     double begin_ = 0, end_ = 1;
     bool silent_ = false;
     std::string labels_;  // "a|b|": put before every stage it reports
+    // One of shares(): its fractions are its own (0..1), and reach the bar
+    // through the group, together with the others'.
+    std::shared_ptr<Group> group_;
+    std::size_t share_ = 0;
 };
 
 }  // namespace fruit

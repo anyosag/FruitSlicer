@@ -925,6 +925,37 @@ tests/         unit/, models/ (procedural generators), golden/ (metric snapshots
   plate notes its design: an earlier disc plate's sheet makes Calibrate's
   next step "Print the new tips plate" instead of scoring or fitting it (its
   scores stay, set aside when the new plate is saved). Not printed yet.
+- **Bars that keep moving (2026-12-01).** The user: "Counting tips"
+  "sometimes doesn't move and stays there". On their job (a mold of 330,000
+  triangles, its lid and two nuts) the count took 22 to 27 s and finished each
+  time, with the bar at half way for most of it. Three reasons:
+  - The planner reported the whole of its stretch done once the islands were
+    found (`step("islands", 1)` on its own control), a few hundredths of its
+    time in: placing the tips layer by layer, pruning and each tip's own load
+    never moved the bar. Each step now has its own stretch, from timings on
+    the mold, its lid, TubeRack_v3, the lid and the eyecup (slicing and the
+    islands 1-3 % of the time, the layers 26-65 %, the supports' lengths 1-6
+    %, each tip's own load 26-69 % in 10 to 16 rounds of about the same
+    time): 2, 4, 48 and 49 % of the bar, then the lengths and the rounds; with
+    no loads worked out, the layers take the bar to 98 %.
+  - The five stops of How many are planned side by side, each in a fifth of
+    the part's stretch, and the bar is the furthest anything has got: the
+    fifth stop's islands took it to the end of the part's stretch at once.
+    Work side by side now reports through `JobControl::shares` (how far the
+    pieces have got together, each by its weight): the stops, the stops below
+    the centre when supports are made, and the parts' trees.
+  - Every part had an equal stretch: the mold's ended at half way, and it
+    took 80 % of the time. A part's stretch now goes by how many layers its
+    triangles cross, all told (`planningWork`).
+
+  The replay of the print had the first fault too (its parts reported the
+  whole stretch, and "Replaying the print" stood at its end), and the search
+  for cups in it reported nothing; both now move the bar through their steps
+  (`analyzeStability`, `hollowRegions` with a control). Planning the mold
+  alone, the bar used to stand still from 3 % of the time to the end; now
+  for 1.9 s of 21 s at most. On a copy of the user's job in the app,
+  Counting tips (44 s on a busy Mac) never stood still for more than 1.2 s.
+  Tips and supports are the same as before.
 - **Quick controls named for what they set (2026-11-13).** The Supports
   panel had three five-stop sliders named after outcomes (Hold, Amount,
   Sturdiness). Measured through the app's own logic on seven placements:

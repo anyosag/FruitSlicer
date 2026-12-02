@@ -1400,6 +1400,40 @@ PlanOn planOn(const Document& doc, std::size_t i, const std::shared_ptr<const Ho
     return on;
 }
 
+// About how much planning each part asks for, to share the bar out between
+// them: how many layers its triangles cross, all told (slicing it, and the
+// planner's work on each layer, go with that). Measured on a job's parts, a
+// mold of 330,000 triangles took 4 times as long as its lid of 12,600, and
+// crossed 7 times as many layers; parts sharing the bar equally, the bar
+// waited at the end of the mold's share for most of the time.
+std::vector<double> planningWork(const Document& doc, const std::shared_ptr<const HollowPlan>& hollow) {
+    std::vector<double> work;
+    for (std::size_t i = 0; i < doc.partCount(); ++i) {
+        const fruit::TriangleMesh& m = *planOn(doc, i, hollow).mesh;
+        double w = 0;
+        for (const fruit::Face& f : m.faces) {
+            const double a = m.vertices[f[0]].z, b = m.vertices[f[1]].z, c = m.vertices[f[2]].z;
+            w += (std::max({a, b, c}) - std::min({a, b, c})) / kLayerHeight + 1;
+        }
+        work.push_back(w);
+    }
+    return work;
+}
+
+// Where each part's stretch of the bar begins and ends, in the parts' order,
+// by the work each asks for (equal stretches when there is none to go by).
+std::vector<std::pair<double, double>> stretches(const std::vector<double>& work) {
+    const double total = std::accumulate(work.begin(), work.end(), 0.0);
+    std::vector<std::pair<double, double>> out;
+    double at = 0;
+    for (const double w : work) {
+        const double share = total > 0 ? w / total : 1.0 / static_cast<double>(work.size());
+        out.push_back({at, std::min(1.0, at + share)});
+        at += share;
+    }
+    return out;
+}
+
 fruit::Placement standing(bool on_plate) {
     fruit::Placement p;
     p.on_plate = on_plate;
@@ -1489,11 +1523,11 @@ SupportPlan planStops(const Document& doc, const PlanOn& on, const SupportChoice
     const int n = kHowManyCentre - stop + 1;
     std::vector<SupportPlan> plans(static_cast<std::size_t>(n));
     doc.placed();
+    const std::vector<fruit::JobControl> each = ctl.shares(plans.size());
     fruit::parallelFor(plans.size(), static_cast<unsigned>(n), [&](std::size_t i) {
         SupportChoices one = c;
         one.how_many = stop + static_cast<int>(i);
-        plans[i] = planTipsAt(doc, on, one, visible, ctl.sub(static_cast<double>(i) / n, static_cast<double>(i + 1) / n),
-                              edits, hollow);
+        plans[i] = planTipsAt(doc, on, one, visible, each[i], edits, hollow);
     });
     // From the centre down, each stop keeps its own plan or the one kept for the stop above.
     for (int i = n - 2; i >= 0; --i) {
@@ -1524,6 +1558,12 @@ JobPlan planJob(const Document& doc, const SupportSetup& s, const std::vector<fr
     const std::vector<RaftGroup> rafts = chosenRafts(doc, s);
     doc.placed();
     const std::size_t n = doc.partCount();
+    // Each part's stretch of the bar by the planning it asks for: none for those planned already.
+    std::vector<double> work = planningWork(doc, hollow);
+    if (known)
+        for (std::size_t i = 0; i < n; ++i)
+            if (known->count(doc.parts()[i].id())) work[i] = 0;
+    const auto at = stretches(work);
     for (std::size_t i = 0; i < n; ++i) {
         const int id = doc.parts()[i].id();
         if (known)
@@ -1532,8 +1572,7 @@ JobPlan planJob(const Document& doc, const SupportSetup& s, const std::vector<fr
                 continue;
             }
         out[id] = planStops(doc, planOn(doc, i, hollow), choicesOn(s, rafts, id), visible,
-                            rest.sub(static_cast<double>(i) / n, static_cast<double>(i + 1) / n,
-                                     n > 1 ? strf("part %zu/%zu", i + 1, n) : std::string()),
+                            rest.sub(at[i].first, at[i].second, n > 1 ? strf("part %zu/%zu", i + 1, n) : std::string()),
                             edits, hollow);
     }
     return out;
@@ -1552,11 +1591,14 @@ std::map<int, TipCounts> partTipCounts(const Document& doc, const SupportSetup& 
     const int order[kQuickStops] = {kHowManyCentre, 2, 1, 4, 5};
     doc.placed();
     const std::size_t n = doc.partCount();
+    // Each part's stretch of the bar by the planning it asks for, and in it the stops together.
+    const auto at = stretches(planningWork(doc, hollow));
     for (std::size_t i = 0; i < n; ++i) {
         const int id = doc.parts()[i].id();
         const PlanOn on = planOn(doc, i, hollow);
         const SupportChoices c = choicesOn(s, rafts, id);
-        const fruit::JobControl part = rest.sub(static_cast<double>(i) / n, static_cast<double>(i + 1) / n);
+        const std::vector<fruit::JobControl> each =
+            rest.sub(at[i].first, at[i].second, n > 1 ? strf("part %zu/%zu", i + 1, n) : std::string()).shares(kQuickStops);
         const SupportPlan* made = nullptr;
         if (known)
             if (const auto it = known->find(id); it != known->end()) made = &it->second;
@@ -1568,12 +1610,12 @@ std::map<int, TipCounts> partTipCounts(const Document& doc, const SupportSetup& 
             // compared with, either way.)
             if (made && stop == clampStop(c.how_many)) {
                 kept[static_cast<std::size_t>(stop - 1)] = *made;
+                each[j].report("points", 1);  // nothing left to do for it
                 return;
             }
             SupportChoices one = c;
             one.how_many = stop;
-            kept[static_cast<std::size_t>(stop - 1)] = planTipsAt(
-                doc, on, one, visible, part.sub(j / double(kQuickStops), (j + 1) / double(kQuickStops)), edits, hollow);
+            kept[static_cast<std::size_t>(stop - 1)] = planTipsAt(doc, on, one, visible, each[j], edits, hollow);
         });
         // ...then the centre first, then down from it, so each lighter stop has the one above to compare with.
         TipCounts tips{};
@@ -2107,11 +2149,14 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
     // part's settings as they are, is kept with it (`with`), and used again.
     std::vector<char> reused(n, 0), kept_tree(n, 0), usable(n, 0);
     doc.placed();
+    // Their stretch of the bar together, each part's tree counting by its tips.
+    std::vector<double> tips(n);
+    for (std::size_t i = 0; i < n; ++i) tips[i] = static_cast<double>(made[i].plan.points.size()) + 1;
+    const std::vector<fruit::JobControl> trees = ctl.sub(0.05, 0.55).shares(tips);
     fruit::parallelFor(n, static_cast<unsigned>(n), [&](std::size_t i) {
-        reused[i] = build(made[i],
-                          ctl.sub(0.05 + 0.5 * static_cast<double>(i) / n, 0.05 + 0.5 * static_cast<double>(i + 1) / n),
-                          keep[i]);
+        reused[i] = build(made[i], trees[i], keep[i]);
         kept_tree[i] = keep[i] != nullptr;
+        trees[i].report("tree", 1);  // (a tree kept from before reports nothing)
     });
     for (std::size_t i = 0; i < n; ++i)
         if (keep[i] && !reused[i]) keep[i]->version = ++cache->made;

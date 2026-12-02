@@ -130,7 +130,7 @@ const char* gradeName(CupGrade g) {
 namespace {
 
 HollowReport findHollows(const LayerStack& layers, double min_area, double min_volume, unsigned threads,
-                         bool measured) {
+                         bool measured, const JobControl& ctl) {
     const size_t n = layers.size();
     HollowReport report;
     report.trap_regions.assign(n, {});
@@ -141,7 +141,9 @@ HollowReport findHollows(const LayerStack& layers, double min_area, double min_v
     std::vector<std::vector<double>> group_cured(n);  // what cures inside each outermost polygon
     // Each layer on its own (in parallel), then numbered in layer order.
     std::vector<std::vector<Hollow>> holes_in(n);
+    // (Its progress: half for the layers, half for the hollows' geometry; the indices are handed out in order.)
     parallelFor(n, threads, [&](size_t L) {
+        if ((L & 31) == 0) ctl.step("cups", 0.5 * static_cast<double>(L) / static_cast<double>(n));
         if (layers.slices[L].empty()) return;
         C::Clipper64 clipper;
         clipper.AddSubject(layers.slices[L]);
@@ -178,6 +180,7 @@ HollowReport findHollows(const LayerStack& layers, double min_area, double min_v
     // The geometry for each hollow in parallel; the joins after, in order.
     std::vector<std::vector<int>> joins(hollows.size());
     parallelFor(hollows.size(), threads, [&](size_t i) {
+        if ((i & 255) == 0) ctl.step("cups", 0.5 + 0.5 * static_cast<double>(i) / static_cast<double>(hollows.size()));
         const Hollow& h = hollows[i];
         open_below[i] = outsideAt(h, h.layer - 1);
         open_above[i] = outsideAt(h, h.layer + 1);
@@ -338,12 +341,14 @@ HollowReport findHollows(const LayerStack& layers, double min_area, double min_v
 
 }  // namespace
 
-HollowReport analyzeHollows(const LayerStack& layers, double min_area, double min_volume, unsigned threads) {
-    return findHollows(layers, min_area, min_volume, threads, true);
+HollowReport analyzeHollows(const LayerStack& layers, double min_area, double min_volume, unsigned threads,
+                            const JobControl& ctl) {
+    return findHollows(layers, min_area, min_volume, threads, true, ctl);
 }
 
-HollowReport hollowRegions(const LayerStack& layers, double min_area, double min_volume, unsigned threads) {
-    return findHollows(layers, min_area, min_volume, threads, false);
+HollowReport hollowRegions(const LayerStack& layers, double min_area, double min_volume, unsigned threads,
+                           const JobControl& ctl) {
+    return findHollows(layers, min_area, min_volume, threads, false, ctl);
 }
 
 }  // namespace fruit

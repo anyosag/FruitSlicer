@@ -608,6 +608,13 @@ private:
     StabilityResult out_;
 };
 
+// Where each step ends on the replay's progress, so the bar keeps moving to the end. Measured on four models that
+// took 1.5 to 36 s (each step's share changes a lot from one to another): the parts take about a third of the time,
+// the joints, rods and depths a tenth, the pulls a fifth, the pull layer by layer a sixth, the skins a tenth, and
+// the replays a hundredth or two.
+constexpr double kModelPartsAt = 0.15, kSupportPartsAt = 0.33, kPartsAt = 0.38, kDepthsAt = 0.48, kPullsAt = 0.68,
+                 kStressAt = 0.85, kSkinsAt = 0.96, kReplaysAt = 0.99;
+
 double Analysis::hingeFactor(const Vec2& xy) const {
     // As the planner has it: a straight ramp across the plate, full at the far edge.
     if (cfg_.peel_bias <= 0 || norm(cfg_.peel_axis) == 0) return 1.0;
@@ -638,6 +645,7 @@ void Analysis::buildParts() {
     } else {
         ctl_.step("parts", 0);
         model_graph_ = std::make_shared<const IslandGraph>(model ? *model : all, cfg_.link_grow);
+        ctl_.step("parts", kModelPartsAt);
     }
     LayerStack rest;  // the supports: each layer less the model
     if (model && in_.standalone_tips) {  // no supports yet: the tips come as given
@@ -667,7 +675,7 @@ void Analysis::buildParts() {
         support_graph_ = std::make_shared<const IslandGraph>(in_.supports ? *in_.supports : rest, cfg_.link_grow);
     }
     const LayerStack& sup = in_.supports ? *in_.supports : rest;
-    ctl_.step("parts", 1);
+    ctl_.step("parts", kSupportPartsAt);
 
     const int nm = static_cast<int>(model_graph_->parts().size());
     const int ns = support_graph_ ? static_cast<int>(support_graph_->parts().size()) : 0;
@@ -1742,7 +1750,8 @@ void Analysis::buildPulls() {
     HollowReport own;
     const HollowReport* hollows = in_.hollows;
     if (!hollows) {
-        own = hollowRegions(*in_.print);  // where its cups are: none of their measures
+        // Where its cups are, none of their measures (with the defaults' sizes), over the pulls' stretch of the bar.
+        own = hollowRegions(*in_.print, 0.5, 1.0, 0, ctl_.sub(kDepthsAt, kPullsAt));
         hollows = &own;
     }
     for (int L = 1; L < layers_ && static_cast<size_t>(L) < hollows->cup_regions.size(); ++L) {
@@ -2512,11 +2521,12 @@ void Analysis::replayPulls() {
     worst_.assign(links_.size(), {});
     const unsigned threads = std::max(1u, std::min<unsigned>(resolveThreads(cfg_.threads), static_cast<unsigned>(std::max(layers_, 1))));
     std::mutex merge;
+    const JobControl bar = ctl_.sub(kPullsAt, kStressAt);
     runThreads(threads, [&](unsigned t, const std::atomic<bool>& stop) {
         Scratch st(n_, layers_, links_.size(), bodies_.size(), group_holds_.size(), nodes_);
         for (int k = static_cast<int>(t); k < layers_; k += static_cast<int>(threads)) {
             if (stop.load()) return;
-            if (t == 0 && (k & 31) == 0) ctl_.step("stress", static_cast<double>(k) / std::max(layers_, 1));
+            if (t == 0 && (k & 31) == 0) bar.step("stress", static_cast<double>(k) / std::max(layers_, 1));
             else if ((k & 31) == 0) ctl_.check();
             step(k, st);
         }
@@ -2534,7 +2544,7 @@ void Analysis::replayPulls() {
     std::sort(seen_.begin(), seen_.end(), [](const Seen& a, const Seen& b) {
         return a.link != b.link ? a.link < b.link : a.step < b.step;
     });
-    ctl_.step("stress", 1);
+    ctl_.step("stress", kStressAt);
 }
 
 void Analysis::finishParts() {
@@ -2694,7 +2704,7 @@ void Analysis::findSkins() {
         }
         if ((L & 63) == 0) ctl_.check();
     });
-    ctl_.step("skins", 1);
+    ctl_.step("skins", kSkinsAt);
 }
 
 // ---------------------------------------------------------------- the replays
@@ -2952,6 +2962,7 @@ void Analysis::runReplays() {
     std::vector<double> tips_with(static_cast<size_t>(replays), -1);
     const unsigned threads =
         std::max(1u, std::min<unsigned>(resolveThreads(cfg_.threads), static_cast<unsigned>(replays)));
+    const JobControl bar = ctl_.sub(kSkinsAt, kReplaysAt);
     runThreads(threads, [&](unsigned t, const std::atomic<bool>& stop) {
         std::vector<double> xi(nc);  // each joint's strength in this replay, as a multiple of its median
         std::vector<Given> given(nc);
@@ -3041,7 +3052,7 @@ void Analysis::runReplays() {
         std::vector<int> lost_by, started_now;
         for (int r = static_cast<int>(t); r < replays; r += static_cast<int>(threads)) {
             if (stop.load()) return;
-            if (t == 0) ctl_.step("replays", static_cast<double>(r) / replays);
+            if (t == 0) bar.step("replays", static_cast<double>(r) / replays);
             else if ((r & 15) == 0) ctl_.check();
             Rng rng(cfg_.seed * 0x9E3779B97F4A7C15ULL + static_cast<std::uint64_t>(r) * 0xD1B54A32D192ED03ULL + 1);
             due.clear();
@@ -3294,7 +3305,7 @@ void Analysis::runReplays() {
             const auto& [n, lost] = by_piece[cand[c].child];
             loss_share_[cand[c].link] = n > 0 ? static_cast<float>(static_cast<double>(lost) / n) : 0.0f;
         }
-    ctl_.step("replays", 1);
+    ctl_.step("replays", kReplaysAt);
 }
 
 // ---------------------------------------------------------------- what to look at
@@ -3537,16 +3548,17 @@ StabilityResult Analysis::run() {
     const auto t0 = std::chrono::steady_clock::now();
     if (!in_.print || in_.print->size() == 0) return std::move(out_);  // no layers: nothing to replay
     buildParts();
-    ctl_.check();
+    ctl_.step("parts", kPartsAt);
     buildLinks();
     sizeJoints();
     buildColumns();
     buildRods();
     buildBodies();
     buildDepths();
+    ctl_.step("parts", kDepthsAt);
     buildSheets();
     buildPulls();
-    ctl_.check();
+    ctl_.step("parts", kPullsAt);
     replayPulls();
     finishParts();
     findRuns();

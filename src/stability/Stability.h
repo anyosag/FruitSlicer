@@ -334,7 +334,8 @@ struct StabilityResult {
     double partChance(int part) const;
 };
 
-// Reports stages "parts" (unless given), "stress", "skins" and "replays".
+// Reports stages "parts", "stress", "skins" and "replays", each over its own
+// stretch of the progress.
 StabilityResult analyzeStability(const StabilityInput& in, const StabilityConfig& cfg,
                                  const JobControl& ctl = JobControl::none());
 

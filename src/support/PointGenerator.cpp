@@ -279,6 +279,7 @@ private:
     void finalize();
     // Rule 4: tips beside those that would carry more than they are trusted with.
     void relieve();
+    bool relieves() const;  // rule 4 is worked out (relieve() does something)
     SupportPoint pointOf(const Tip& t) const;
     // The spot for a tip beside tip `ti`, within `reach` of it: where the
     // model's underside is furthest from every tip (-1: none).
@@ -295,6 +296,12 @@ private:
     const PointGenOptions& opts_;
     const JobControl& ctl_;
     const bool check_ = false;
+    // Where each step ends on the progress: slicing, the islands, the layers one by one, pruning (each tip's own
+    // load has the rest). Each step has its own stretch of the bar, so it keeps moving to the end.
+    struct Bar {
+        double sliced, islands, layers, pruned;
+    };
+    Bar bar_{};
     const std::vector<SupportPoint>* dropped_in_ = nullptr;
     const std::vector<TiedTip>* tied_in_ = nullptr;
     std::vector<std::vector<int>> tied_by_layer_;
@@ -1512,7 +1519,19 @@ void Generator::stabilize(int layer) {
 
 // ---------------------------------------------------------------- run
 
+// Within the stretch of the bar for each tip's own load: where working out the
+// supports' lengths ends and the rounds begin.
+constexpr double kLengthsAt = 0.06;
+
+bool Generator::relieves() const {
+    return opts_.relieve && !check_ && cfg_.tip_load_limit > 0 && cfg_.relief_rounds > 0;
+}
+
 void Generator::setup() {
+    // Measured on models that took 1 to 18 s to plan: slicing and the islands take a few hundredths of the time,
+    // the layers a quarter to two thirds, pruning under a hundredth, and each tip's own load, where it is worked
+    // out, the rest (its rounds about the same time each, 10 to 16 of them).
+    bar_ = relieves() ? Bar{0.02, 0.04, 0.48, 0.49} : Bar{0.03, 0.06, 0.98, 1.0};
     tree_.build(mesh_);
     if (opts_.layers) {
         if (std::abs(opts_.layers->layer_height - cfg_.layer_height) > 1e-9)
@@ -1520,12 +1539,13 @@ void Generator::setup() {
         layers_ptr_ = opts_.layers;
     } else {
         layers_ptr_ = std::make_shared<const LayerStack>(
-            sliceModel(mesh_, cfg_.layer_height, nullptr, opts_.slice_threads, ctl_.sub(0, 0.25)));
+            sliceModel(mesh_, cfg_.layer_height, nullptr, opts_.slice_threads, ctl_.sub(0, bar_.sliced)));
     }
     layers_p_ = layers_ptr_.get();
-    ctl_.step("islands", 0);
+    const JobControl islands = ctl_.sub(bar_.sliced, bar_.islands);
+    islands.step("islands", 0);
     graph_ = IslandGraph(layers(), cfg_.link_grow, opts_.slice_threads);
-    ctl_.step("islands", 1);
+    islands.step("islands", 1);
     edges_ = SharpEdgeIndex(mesh_, cfg_.sharp_edge_angle_deg);
     costf_.cosmetic = opts_.cosmetic;
     costf_.edges = &edges_;
@@ -1609,7 +1629,7 @@ PointGenResult Generator::run() {
     st.islands = graph_.islands().size();
 
     const int stab_every = std::max(1, static_cast<int>(std::lround(0.5 / cfg_.layer_height)));
-    const JobControl per_layer = ctl_.sub(0.3, 0.9);
+    const JobControl per_layer = ctl_.sub(bar_.islands, bar_.layers);
     const double nl = static_cast<double>(std::max<size_t>(layers().size(), 1));
     for (size_t L = 0; L < layers().size(); ++L) {
         const int layer = static_cast<int>(L);
@@ -1688,7 +1708,7 @@ PointGenResult Generator::run() {
           << "; large cross-sections raise peel force — consider tilting";
         warn("peak_area", m.str(), st.peak_layer, {0, 0, layers().layerBottom(st.peak_layer)});
     }
-    ctl_.step("points", 0.9);
+    ctl_.step("points", bar_.layers);
     finalize();
     ctl_.report("points", 1);
     st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1834,6 +1854,7 @@ void Generator::finalize() {
         }
     }
 
+    ctl_.step("points", bar_.pruned);
     relieve();
 
     for (size_t si = 0; si < samples_.size(); ++si)
@@ -1979,7 +2000,9 @@ SupportPoint Generator::pointOf(const Tip& t) const {
 
 void Generator::relieve() {
     PointGenStats& st = result_.stats;
-    if (!opts_.relieve || check_ || !(cfg_.tip_load_limit > 0) || cfg_.relief_rounds <= 0) return;
+    if (!relieves()) return;
+    // Its stretch of the bar: the supports' lengths, then the rounds (most stop before the last).
+    const JobControl bar = ctl_.sub(bar_.pruned, 1.0);
     // How long each tip's support will be, where the caller can say (by tip;
     // 0: down to the plate). Asked once, for the tips as they are planned
     // now; for a tip this rule adds, see below.
@@ -1996,6 +2019,8 @@ void Generator::relieve() {
         if (len.size() == pts.size())
             for (size_t i = 0; i < of.size(); ++i) rod[of[i]] = std::max(0.0, len[i]);
     }
+    bar.step("points", kLengthsAt);
+    const JobControl round_bar = bar.sub(kLengthsAt, 1.0);
     const StabilityConfig sc = stabilityConfig(cfg_);
     StandaloneCache kept;  // the model's own work in the loads, the same every round
     // (The parts are this planner's own until it hands them on: lent, not given.)
@@ -2034,7 +2059,7 @@ void Generator::relieve() {
     };
     bool changed_last = false;  // the last round changed tips nobody has worked the loads out for since
     for (int round = 0; round < cfg_.relief_rounds; ++round) {
-        ctl_.check();
+        round_bar.step("points", static_cast<double>(round) / cfg_.relief_rounds);
         std::vector<Over> over = overNow();
         changed_last = false;
         st.relief_left = over.size();

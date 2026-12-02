@@ -16,6 +16,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <set>
 #include <string>
 #include <system_error>
@@ -49,6 +50,7 @@
 #include "mesh/Primitives.h"
 #include "mesh/StlIO.h"
 #include "printer/PrinterProfile.h"
+#include "stability/Stability.h"
 #include "support/OrientationSearch.h"
 #include "support/PointGenerator.h"
 #include "support/SupportTree.h"
@@ -134,6 +136,63 @@ TEST_CASE("job control: cancel is shared by children; none() is inert", "[jobs]"
     JobControl::none().cancel();
     CHECK_FALSE(JobControl::none().cancelled());
     CHECK_NOTHROW(JobControl::none().check());
+}
+
+TEST_CASE("job control: work side by side fills the bar together, not at the pace of the furthest", "[jobs]") {
+    Recorder rec;
+    JobControl ctl(rec.sink());
+    const std::vector<JobControl> each = ctl.sub(0.5, 1.0, "outer").shares(4);
+    REQUIRE(each.size() == 4);
+    // One piece done: a quarter of the stretch, where a sub() of its own would have filled it.
+    each[3].report("x", 1.0);
+    CHECK(rec.seen.back().second == Approx(0.5 + 0.5 * 0.25));
+    CHECK(rec.seen.back().first == "outer|x");
+    // A piece's own children and labels, inside its share.
+    each[0].sub(0.0, 0.5, "inner").report("y", 1.0);
+    CHECK(rec.seen.back().first == "outer|inner|y");
+    each[1].report("x", 0.5);
+    each[2].report("x", 0.5);
+    CHECK(rec.seen.back().second == Approx(0.5 + 0.5 * (0.25 + 3 * 0.125)));
+    // A piece never goes back; all of them done is the end of the stretch.
+    each[1].report("x", 0.1);
+    CHECK(rec.seen.back().second == Approx(0.5 + 0.5 * (0.25 + 3 * 0.125)));
+    for (const JobControl& c : each) c.report("x", 1.0);
+    CHECK(rec.seen.back().second == Approx(1.0));
+    CHECK(rec.monotonic());
+
+    // Weighted: each piece counts by its weight; one with none counts for nothing; pieces of a piece.
+    Recorder w;
+    JobControl wc(w.sink());
+    const std::vector<JobControl> parts = wc.shares({3.0, 1.0, 0.0});
+    parts[1].report("b", 1.0);
+    CHECK(w.seen.back().second == Approx(0.25));
+    parts[2].report("c", 1.0);
+    CHECK(w.seen.back().second == Approx(0.25));
+    const std::vector<JobControl> halves = parts[0].shares(2);
+    halves[0].report("a", 1.0);
+    CHECK(w.seen.back().second == Approx(0.25 + 0.75 * 0.5));
+    // No weights to go by: equal pieces.
+    Recorder z;
+    JobControl(z.sink()).shares({0.0, 0.0})[0].report("z", 1.0);
+    CHECK(z.seen.back().second == Approx(0.5));
+
+    // The cancel flag is the parent's; silent pieces and none()'s report nothing.
+    wc.cancel();
+    CHECK_THROWS_AS(halves[1].check(), Cancelled);
+    const std::size_t before = rec.seen.size();
+    ctl.silent().shares(2)[0].report("q", 1.0);
+    JobControl::none().shares(2)[1].report("q", 1.0);
+    CHECK(rec.seen.size() == before);
+    CHECK_FALSE(JobControl::none().shares(1)[0].cancelled());
+
+    // From many threads at once: never backwards, and the end when all are done.
+    Recorder many;
+    const std::vector<JobControl> threads = JobControl(many.sink()).shares(8);
+    parallelFor(8, 8, [&](std::size_t i) {
+        for (int k = 1; k <= 50; ++k) threads[i].report("t", k / 50.0);
+    });
+    CHECK(many.monotonic());
+    CHECK(many.seen.back().second == Approx(1.0));
 }
 
 TEST_CASE("worker threads: the first exception reaches the caller, nothing terminates", "[jobs]") {
@@ -234,6 +293,64 @@ TEST_CASE("point generation: stages, cancellation and returned layer analysis", 
             if (auto h = w.lock()) h->cancel();
     });
     CHECK_THROWS_AS(generateSupportPoints(m, cfg, {}, *holder), Cancelled);
+}
+
+TEST_CASE("point generation: every step moves the bar, none takes it to the end early", "[jobs]") {
+    // The islands, a few hundredths of the time, used to report the whole of the planner's stretch: placing the tips
+    // layer by layer, pruning and each tip's own load (nearly all the time on large models) never moved the bar.
+    const TriangleMesh m = testModel();
+    SupportConfig cfg;
+    cfg.layer_height = 0.05;
+    for (const bool relieve : {false, true}) {
+        CAPTURE(relieve);
+        Recorder rec;
+        PointGenOptions o;
+        o.relieve = relieve;
+        generateSupportPoints(m, cfg, o, JobControl(rec.sink()));
+        CHECK(rec.monotonic());
+        CHECK(rec.seen.back().second == Approx(1.0));
+        std::set<double> placing;
+        for (const auto& [stage, f] : rec.seen)
+            if (stage == "points") placing.insert(f);
+        REQUIRE_FALSE(placing.empty());
+        CHECK(*placing.begin() < 0.1);  // the layers start near the start of the bar...
+        CHECK(placing.size() >= 8);     // ...and move it as they go
+    }
+}
+
+TEST_CASE("print replay: every step moves the bar, none takes it to the end early", "[jobs]") {
+    // Building the parts used to report the whole of the replay's stretch: the pulls, the pull layer by layer and
+    // the replays (nearly all the time) never moved the bar. A 6 mm slab held 2 mm up by one support under its
+    // middle: the support's joint to it is what the replays break.
+    const auto square = [](double half) {
+        return Path{toPoint({-half, -half}), toPoint({half, -half}), toPoint({half, half}), toPoint({-half, half})};
+    };
+    LayerStack print, model;
+    for (LayerStack* s : {&print, &model}) {
+        s->layer_height = 0.05;
+        s->slices.resize(80);
+        for (int L = 0; L < 80; ++L) s->sample_z.push_back((L + 0.5) * 0.05);
+    }
+    for (int L = 0; L < 40; ++L) print.slices[static_cast<size_t>(L)] = {square(0.5)};
+    for (int L = 40; L < 80; ++L) print.slices[static_cast<size_t>(L)] = model.slices[static_cast<size_t>(L)] = {square(3)};
+    StabilityInput in;
+    in.print = &print;
+    in.model = &model;
+    in.tips.push_back({{0, 0, 2.0}, 1.0});
+    Recorder rec;
+    analyzeStability(in, StabilityConfig{}, JobControl(rec.sink()));
+    CHECK(rec.monotonic());
+    std::map<std::string, double> first;
+    std::set<double> replays;
+    for (const auto& [stage, f] : rec.seen) {
+        first.emplace(stage, f);
+        if (stage == "replays") replays.insert(f);
+    }
+    REQUIRE(first.count("stress"));
+    REQUIRE(first.count("replays"));
+    CHECK(first.at("stress") < 0.8);
+    CHECK(first.at("replays") < 0.99);
+    CHECK(replays.size() >= 3);
 }
 
 TEST_CASE("orientation search: same results on 1 or many threads; finalists keep their points", "[jobs]") {

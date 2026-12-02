@@ -10,6 +10,10 @@
 #include <algorithm>
 #include <filesystem>
 #include <map>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include <miniz.h>
 #include <nlohmann/json.hpp>
@@ -216,6 +220,51 @@ TEST_CASE("Supports per part: a part's own settings are its alone", "[gui][suppo
     const TipCounts job = jobTipCounts(counts, doc->supports.setup());
     for (std::size_t k = 0; k < kQuickStops; ++k) CHECK(job[k] == counts.at(a)[k] + counts.at(b)[kQuickStops - 1]);
     CHECK(job[kHowManyCentre - 1] == more.tips);
+}
+
+// Every progress report, in order.
+struct Reports {
+    std::mutex mu;
+    std::vector<std::pair<std::string, double>> seen;
+    fruit::JobControl control() {
+        return fruit::JobControl([this](std::string_view stage, double f) {
+            std::lock_guard<std::mutex> lock(mu);
+            seen.emplace_back(std::string(stage), f);
+        });
+    }
+    bool monotonic() const {
+        for (std::size_t i = 1; i < seen.size(); ++i)
+            if (seen[i].second < seen[i - 1].second) return false;
+        return true;
+    }
+    // Where the bar was at the first report whose stage starts with `prefix` (-1: none).
+    double firstOf(const std::string& prefix) const {
+        for (const auto& [stage, f] : seen)
+            if (stage.rfind(prefix, 0) == 0) return f;
+        return -1;
+    }
+};
+
+TEST_CASE("Supports per part: each part's stretch of the bar goes by the planning it asks for", "[gui][supports][parts]") {
+    // A 6 mm cube, then a 24 mm one: the big one's sides cross four times as many layers. Sharing the bar equally,
+    // the bar went to half way while the small one was planned, then stood there while the big one was.
+    const auto doc = jobOf({partOf(cube(6), "small", {-20, 0}), partOf(cube(24), "big", {20, 0})});
+    Reports plan;
+    planJob(*doc, doc->supports.setup(), {}, plan.control());
+    CHECK(plan.monotonic());
+    CHECK(plan.seen.back().second == Approx(1.0));
+    const double big = plan.firstOf("part 2/2|");
+    CHECK(big > 0.1);
+    CHECK(big < 0.35);  // about a fifth of the way
+
+    // The counts for each stop of How many: the five stops of a part side by side fill its stretch together, so
+    // the bar is where the small part's stretch ends when the big one starts, not at the end of the bar's half.
+    Reports counts;
+    const auto tips = partTipCounts(*doc, doc->supports.setup(), {}, counts.control());
+    REQUIRE(tips.size() == 2);
+    CHECK(counts.monotonic());
+    CHECK(counts.seen.back().second == Approx(1.0));
+    CHECK(counts.firstOf("part 2/2|") == Approx(big).margin(0.02));
 }
 
 TEST_CASE("Supports per part: a part on the plate beside a part on a raft", "[gui][supports][parts][slow]") {
