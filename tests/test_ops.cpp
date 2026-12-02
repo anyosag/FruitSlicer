@@ -991,6 +991,14 @@ TEST_CASE("Copies: room between the parts and beside each counts, not only round
         // The first goes right beside the part copied: as near as the gap lets it.
         CHECK(std::hypot(s.moves[0].x, s.moves[0].y) == Approx(30 + o.gap));
     }
+    // As near in front or behind as beside: a part as wide as the plate gets its copy exactly the gap in front.
+    {
+        const std::vector<TriangleMesh> ms{box(-100, -10, 0, 100, 10, 5)};
+        const CopySpots s = copySpots(shapesOf(ms), 0, 1, o);
+        REQUIRE(s.moves.size() == 1);
+        CHECK(s.moves[0].x == 0);
+        CHECK(std::abs(s.moves[0].y) == Approx(20 + o.gap));
+    }
     // A small part at the edge beside two big ones (as in the job it was
     // reported on): the plate in front of it and behind it is clear, though
     // its neighbour is only just over the gap away.

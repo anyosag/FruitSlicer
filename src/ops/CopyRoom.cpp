@@ -85,12 +85,18 @@ Poly minkowski(Poly P, Poly Q) {
 }
 
 // Where the line at height `y` crosses `p` grown by `r` (convex, so one
-// range, lo to hi). False when it misses. The grown polygon is the polygon,
-// a disk at each corner and a band along each edge: the range runs from the
-// least to the greatest crossing of any of them.
+// range, lo to hi). False when it misses, or only runs along its top or
+// bottom: what is inside is strictly between lo and hi on a line strictly
+// between those. The grown polygon is the polygon, a disk at each corner
+// and a band along each edge: the range runs from the least to the greatest
+// crossing of any of them.
 bool rowRange(const Poly& p, double r, double y, double& lo, double& hi) {
     lo = kInf;
     hi = -kInf;
+    double y0 = kInf, y1 = -kInf;
+    for (const Vec2& q : p) y0 = std::min(y0, q.y), y1 = std::max(y1, q.y);
+    constexpr double e = 1e-9;  // a copy exactly `gap` in front or behind may stand, as one beside it may
+    if (y <= y0 - r + e || y >= y1 + r - e) return false;
     const auto edge = [&](const Vec2& a, const Vec2& b) {
         if ((a.y > y && b.y > y) || (a.y < y && b.y < y)) return;
         if (a.y == b.y) {
