@@ -1,0 +1,14 @@
+{
+  "size": [1440, 900],
+  "scale": 1,
+  "steps": [
+    {"open": "@demo"}, {"wait": "jobs"}, {"health": "place"}, {"wait": "jobs"}, {"move": [-80, -40]},
+    {"add_part": "@demo"}, {"wait": "jobs"}, {"health": "place"}, {"wait": "jobs"}, {"move": [80, 40]},
+    {"select_part": 1}, {"tool": "duplicate"}, {"duplicate": 1}, {"view": "top"}, {"collisions": "wait"},
+    {"shot": "g3c_duplicate_between"},
+
+    {"open": "@demo"}, {"unsaved": "discard"}, {"wait": "jobs"}, {"health": "place"}, {"wait": "jobs"},
+    {"scale": 250}, {"close_tool": true}, {"tool": "duplicate"}, {"duplicate": 1}, {"view": "top"}, {"collisions": "wait"},
+    {"shot": "g3c_duplicate_move_it"}
+  ]
+}

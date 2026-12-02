@@ -117,30 +117,20 @@ JobPicture drawLayout(const Document& doc, const LayoutSearch& s, const fruit::o
 
 }  // namespace
 
-LayoutSearch findLayouts(const Document& doc, double gap, bool turn, const fruit::JobControl& ctl) {
-    const auto t0 = std::chrono::steady_clock::now();
-    LayoutSearch s;
-    s.revision = doc.revision();
-    s.gap = gap;
+std::vector<fruit::ops::NestPart> partsFromAbove(const Document& doc, bool& fresh) {
     const SupportState& sup = doc.supports;
-    const bool fresh = sup.result && sup.fresh(doc.revision(), doc.supportSettings());
-    s.supports = fresh;
+    fresh = sup.result && sup.fresh(doc.revision(), doc.supportSettings());
     const fruit::TreeConfig tc = fresh ? sup.result->tree_cfg : treeConfig(sup.choices);
     // How far a raft reaches past the foot of a support, at its widest (a frame's too).
     const double past_foot = fruit::raftPastFoot(tc);
     std::vector<fruit::ops::NestPart> parts;
-    double margin = 0;
+    std::vector<int> ids;
     for (const Part& p : doc.parts()) {
-        s.part_ids.push_back(p.id());
+        ids.push_back(p.id());
         fruit::ops::NestPart np;
         np.mesh = &p.placed();
-        loadOf(*np.mesh, np.load, np.load_at);
-        const OrientState& o = doc.orientOf(p.id());
-        if (o.nowFresh(p.revision())) np.big_layer = o.now.biggest_layer;
-        np.may_turn = turn;
         // Without its supports made for it here, a raft reaches past its outline by about a foot's half and the rest.
         if (!fresh && !p.placement().on_plate) np.grow = tc.base_diameter / 2 + past_foot;
-        margin = std::max(margin, fruit::plateMargin(p.placement()));
         parts.push_back(std::move(np));
     }
     // Each support's foot and pad, with the part it holds.
@@ -149,11 +139,34 @@ LayoutSearch findLayouts(const Document& doc, double gap, bool turn, const fruit
         for (const fruit::Pillar& P : r.tree.pillars) {
             if (P.on_model || P.merged) continue;
             const int id = doc.partNear({P.xy.x, P.xy.y, P.top});
-            const auto it = std::find(s.part_ids.begin(), s.part_ids.end(), id);
-            if (it == s.part_ids.end()) continue;
+            const auto it = std::find(ids.begin(), ids.end(), id);
+            if (it == ids.end()) continue;
             const double foot = std::max(P.base_diameter > 0 ? P.base_diameter : tc.base_diameter, P.diameter);
-            parts[static_cast<std::size_t>(it - s.part_ids.begin())].disks.push_back({P.xy, foot / 2 + past_foot});
+            parts[static_cast<std::size_t>(it - ids.begin())].disks.push_back({P.xy, foot / 2 + past_foot});
         }
+    }
+    return parts;
+}
+
+LayoutSearch findLayouts(const Document& doc, double gap, bool turn, const fruit::JobControl& ctl) {
+    const auto t0 = std::chrono::steady_clock::now();
+    LayoutSearch s;
+    s.revision = doc.revision();
+    s.gap = gap;
+    const SupportState& sup = doc.supports;
+    bool fresh = false;
+    std::vector<fruit::ops::NestPart> parts = partsFromAbove(doc, fresh);
+    s.supports = fresh;
+    double margin = 0;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const Part& p = doc.parts()[i];
+        s.part_ids.push_back(p.id());
+        fruit::ops::NestPart& np = parts[i];
+        loadOf(*np.mesh, np.load, np.load_at);
+        const OrientState& o = doc.orientOf(p.id());
+        if (o.nowFresh(p.revision())) np.big_layer = o.now.biggest_layer;
+        np.may_turn = turn;
+        margin = std::max(margin, fruit::plateMargin(p.placement()));
     }
     fruit::ops::NestOptions no;
     no.plate_width = doc.printer.build_x;

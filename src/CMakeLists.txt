@@ -51,6 +51,7 @@ add_library(fruit_core
   ops/MeshOps.cpp
   ops/Arrange.cpp
   ops/Nest.cpp
+  ops/CopyRoom.cpp
   ops/TextSolid.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/font_text_inter.cpp
 )

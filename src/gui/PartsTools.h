@@ -29,9 +29,14 @@ struct ToolReport {
     std::string message;   // in words, for the panel
 };
 
-// Copies of the selected part. The other parts stay where they are: the
-// copies go in the room beside them (found with ops::arrange), `gap` mm from
-// everything. A copy that has no room is not made.
+// Copies of the selected part, each turned as it is. Every part stays where
+// it is: each copy goes in a clear spot on the plate (ops::copySpots, by each
+// part's outline seen from above, wherever there is room: between parts,
+// beside one, round its corners), near the part where it can, `gap` mm from
+// every part, its raft clear of theirs and the plate's margin kept. A copy
+// that has no room is not made, and the report says why: no clear spot left,
+// the part would have to move, the plate is too small for two, or the part
+// is bigger than the plate.
 ToolReport duplicatePart(const Document& doc, PartsEdit& e, int copies, double gap);
 
 // "3 parts"; "a, b and c": for the tools' reports.

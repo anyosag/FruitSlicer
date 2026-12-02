@@ -38,6 +38,13 @@ struct LayoutSearch {
     double seconds = 0;
 };
 
+// Each part seen from above, as Arrange and Duplicate lay parts out
+// (ops::NestPart, in the job's order): its placed mesh and, when the supports
+// were made for the job as it is (`fresh`), their feet and raft pads; without
+// them, a part on a raft grows by how far its raft reaches past its outline.
+// Only the mesh, the disks and the grow are set.
+std::vector<fruit::ops::NestPart> partsFromAbove(const Document& doc, bool& fresh);
+
 // Every part laid out, `gap` mm between their outlines (their supports and
 // rafts included), turned about the vertical only when `turn`. Progress:
 // the search, then the pictures.

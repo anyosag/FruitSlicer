@@ -63,8 +63,8 @@ void duplicatePanel(App& app, Document& doc) {
     groupLabel("Copies");
     double n = st.copies;
     if (numberRow("How many copies", "copies", &n, "", 1, kMaxCopies)) st.copies = std::clamp(static_cast<int>(n), 1, kMaxCopies);
-    text(strf("Each copy goes in the room beside the other parts, %g mm clear of them. The other parts do not move. "
-              "Supports need making again.",
+    text(strf("Each copy goes in a clear spot on the plate, near the part where there is room: %g mm from the other "
+              "parts, with room for its raft. The other parts do not move. Supports need making again.",
               kPartGap)
              .c_str(),
          fonts().regular, size::Help, col::TextMuted, true);

@@ -16,6 +16,8 @@
 #include "mesh/ModelLoad.h"
 #include "mesh/Primitives.h"
 #include "ops/MeshOps.h"
+#include "ops/Nest.h"
+#include "support/Raft.h"
 
 using Catch::Approx;
 using Catch::Matchers::ContainsSubstring;
@@ -607,4 +609,143 @@ TEST_CASE("Supports planned for the hinge move only towards it", "[gui][parts-to
     const MovedTips away = moveTo({0, -40});
     CHECK_FALSE(away.ok);
     CHECK_THAT(away.why, ContainsSubstring("hinge"));
+}
+
+
+// ---- Duplicate: room wherever the plate is clear ----
+
+namespace {
+
+ToolReport duplicateOf(Document& doc, int part, int copies) {
+    doc.select(doc.parts()[static_cast<std::size_t>(part)].id());
+    ToolReport r;
+    doc.editParts([&](PartsEdit& e) { r = duplicatePart(doc, e, copies, kPartGap); });
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("Duplicate: the room between parts counts, not only the room round them all", "[gui][parts-tools]") {
+    // Two brackets at opposite corners of an otherwise empty plate. The
+    // rectangle round both covers nearly all of it, and Duplicate used to look
+    // for room only outside that: "No copy fitted".
+    const auto doc = jobOf({partOf(box(30, 20, 24), "a", {-80, -40}), partOf(box(30, 20, 24), "b", {80, 40})});
+    const ToolReport one = duplicateOf(*doc, 0, 1);
+    CHECK(one.done == 1);
+    CHECK_THAT(one.message, ContainsSubstring("Made 1 copy"));
+    REQUIRE(doc->partCount() == 3);
+    checkLaidOut(*doc, kPartGap);
+    // Right beside the part copied, as near as the gap lets it.
+    const fruit::Vec2 at = doc->parts()[2].placement().offset;
+    CHECK(std::hypot(at.x + 80, at.y + 40) == Approx(30 + kPartGap));
+    const ToolReport more = duplicateOf(*doc, 0, 6);
+    CHECK(more.done == 6);
+    checkLaidOut(*doc, kPartGap);
+
+    // Three spread across the plate, the middle one copied: also refused before.
+    const auto three = jobOf({partOf(box(30, 20, 24), "a", {-80, -40}), partOf(box(30, 20, 24), "b", {0, 0}),
+                              partOf(box(30, 20, 24), "c", {80, 40})});
+    CHECK(duplicateOf(*three, 1, 4).done == 4);
+    checkLaidOut(*three, kPartGap);
+}
+
+TEST_CASE("Duplicate: a small part beside big ones gets its copies beside it", "[gui][parts-tools]") {
+    // As in the job it was reported on: two big moulds side by side and a nut
+    // at the plate's right edge, only just over the gap from the lid. The plate
+    // in front of the nut and behind it is clear; the old search said "No copy
+    // fitted", while Add a part found room there.
+    const auto doc = jobOf({partOf(box(88, 96.6, 64), "mould", {-52, 0}), partOf(box(88.2, 94.3, 50), "lid", {41.3, 0}),
+                            partOf(box(10.9, 10.9, 4), "nut", {96, 0})});
+    const ToolReport rep = duplicateOf(*doc, 2, 4);
+    CHECK(rep.done == 4);
+    CHECK_THAT(rep.message, ContainsSubstring("Made 4 copies"));
+    REQUIRE(doc->partCount() == 7);
+    checkLaidOut(*doc, kPartGap);
+    for (std::size_t i = 3; i < 7; ++i) {
+        CHECK(doc->parts()[i].placement().offset.x == Approx(96));  // in line with it, in front and behind
+        CHECK(doc->parts()[i].name().rfind("nut ", 0) == 0);
+    }
+}
+
+TEST_CASE("Duplicate: copies of a part lying askew keep its turn and are kept apart by its outline", "[gui][parts-tools]") {
+    NewPart bar = partOf(box(80, 8, 5), "bar");
+    bar.placement.rotation_deg = {0, 0, 30};
+    const auto doc = jobOf({bar});
+    const ToolReport rep = duplicateOf(*doc, 0, 5);
+    CHECK(rep.done == 5);
+    for (const Part& p : doc->parts()) CHECK(p.placement().rotation_deg.z == 30);
+    checkApart(*doc, kPartGap);
+    // Side by side along their length: closer than their rectangles would let them be.
+    CHECK(doc->parts()[0].footprintBox().overlaps(doc->parts()[1].footprintBox()));
+}
+
+TEST_CASE("Duplicate: a raft that reaches further than half the gap keeps clear of the others'", "[gui][parts-tools]") {
+    const auto doc = jobOf({partOf(box(30, 20, 10), "a")});
+    doc->supports.choices.raft.frame = true;  // a frame round the pads: the raft reaches well past the part
+    const fruit::TreeConfig tc = treeConfig(doc->supports.choices);
+    const double reach = tc.base_diameter / 2 + fruit::raftPastFoot(tc);
+    REQUIRE(reach > kPartGap / 2);
+    CHECK(duplicateOf(*doc, 0, 4).done == 4);
+    checkApart(*doc, 2 * reach);
+
+    // Flat on the plate, with no raft: the gap is all they need.
+    NewPart flat = partOf(box(30, 20, 10), "flat");
+    flat.placement.on_plate = true;
+    const auto plain = jobOf({flat});
+    plain->supports.choices.raft.frame = true;
+    CHECK(duplicateOf(*plain, 0, 4).done == 4);
+    checkApart(*plain, kPartGap);
+    double least = 1e300;
+    for (std::size_t i = 1; i < plain->partCount(); ++i)
+        least = std::min(least, outlineGap(plain->parts()[0].footprint(), plain->parts()[i].footprint()));
+    CHECK(least < 2 * reach);
+}
+
+TEST_CASE("Duplicate: says in words why no copy fits", "[gui][parts-tools]") {
+    // In the middle and 90 mm wide: no room either side, but there would be if it moved.
+    const auto middle = jobOf({partOf(box(90, 90, 10), "slab")});
+    ToolReport r = duplicateOf(*middle, 0, 1);
+    CHECK(r.done == 0);
+    CHECK_THAT(r.message, ContainsSubstring("No copy fitted beside slab where it stands"));
+    CHECK_THAT(r.message, ContainsSubstring("move it to one side first"));
+    // 120 mm wide: the plate can't hold two.
+    const auto wide = jobOf({partOf(box(120, 90, 10), "tray")});
+    r = duplicateOf(*wide, 0, 1);
+    CHECK(r.done == 0);
+    CHECK_THAT(r.message, ContainsSubstring("the plate is too small for two of tray (120.0 × 90.0 mm each, 5 mm apart)"));
+    // Bigger than the plate.
+    const auto huge = jobOf({partOf(box(250, 50, 10), "beam")});
+    r = duplicateOf(*huge, 0, 1);
+    CHECK(r.done == 0);
+    CHECK_THAT(r.message, ContainsSubstring("beam is bigger than the plate"));
+    // The others take the room, and it moving would not make enough.
+    const auto three = jobOf({partOf(box(60, 100, 10), "a", {-70, 0}), partOf(box(60, 100, 10), "b", {0, 0}),
+                              partOf(box(60, 100, 10), "c", {70, 0})});
+    r = duplicateOf(*three, 1, 1);
+    CHECK(r.done == 0);
+    CHECK_THAT(r.message, ContainsSubstring("no clear spot on the plate is big enough for one (60.0 × 100.0 mm, 5 mm from the other parts)"));
+    CHECK_THAT(r.message, ContainsSubstring("Arrange may make room"));
+    CHECK(three->partCount() == 3);
+    CHECK_FALSE(three->canUndo());
+}
+
+TEST_CASE("Duplicate: with supports made, the copies' rafts keep clear of the feet beside them", "[gui][parts-tools][slow]") {
+    auto doc = jobOf({partOf(shelf(), "a", {0, 0})});
+    makeSupports(*doc);
+    bool fresh = false;
+    const std::vector<fruit::ops::NestPart> above = partsFromAbove(*doc, fresh);
+    REQUIRE(fresh);
+    const std::vector<fruit::ops::NestDisk> feet = above[0].disks;
+    REQUIRE_FALSE(feet.empty());
+    const fruit::Vec2 from = doc->part().placement().offset;
+    CHECK(duplicateOf(*doc, 0, 3).done == 3);
+    checkApart(*doc, kPartGap);
+    // Each part's feet and pads where they are (a copy's where the part's would be, moved with it).
+    for (std::size_t i = 0; i < doc->partCount(); ++i)
+        for (std::size_t j = i + 1; j < doc->partCount(); ++j) {
+            const fruit::Vec2 di = doc->parts()[i].placement().offset - from, dj = doc->parts()[j].placement().offset - from;
+            for (const fruit::ops::NestDisk& a : feet)
+                for (const fruit::ops::NestDisk& b : feet)
+                    CHECK(fruit::distance(a.at + di, b.at + dj) >= a.radius + b.radius - 1e-6);
+        }
 }

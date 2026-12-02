@@ -61,7 +61,7 @@ void App::duplicateOnce(int id) {
     if (!doc_ || !doc_->findPart(id) || placing()) return;
     selectPart(id);
     duplicateParts(1);
-    // No room beside it: the Duplicate tool says so, and offers more room through Arrange.
+    // No room for a copy: the Duplicate tool says why, and what would make room.
     if (parts_tools_.last.done < 1) openTool(Tool::Duplicate);
 }
 

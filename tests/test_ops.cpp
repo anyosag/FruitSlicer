@@ -9,11 +9,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <random>
 #include <set>
 #include <utility>
 
 #include "mesh/Primitives.h"
 #include "ops/Arrange.h"
+#include "ops/CopyRoom.h"
 #include "ops/Nest.h"
 #include "ops/MeshOps.h"
 #include "ops/TextSolid.h"
@@ -924,6 +926,165 @@ TEST_CASE("Nest: the same answer on one thread or many, and the picks are the be
     // All different to look at.
     for (std::size_t i = 0; i < picks.size(); ++i)
         for (std::size_t j = i + 1; j < picks.size(); ++j) CHECK(picks[i].layout.covers != picks[j].layout.covers);
+}
+
+// ---- Room for copies (Duplicate): copies of one part among parts that stay ----
+
+namespace {
+
+// The convex outline of `m` seen from above, moved by `d`.
+std::vector<Vec2> hullMoved(const TriangleMesh& m, Vec2 d) {
+    std::vector<Vec2> pts;
+    for (const Vec3& v : m.vertices) pts.push_back(Vec2{v.x, v.y} + d);
+    return convexHull(std::move(pts));
+}
+
+// Parts as Duplicate sees them: flat on the plate (no raft) unless `reach` is given.
+std::vector<CopyShape> shapesOf(const std::vector<TriangleMesh>& ms, double reach = 0) {
+    std::vector<CopyShape> out;
+    for (const TriangleMesh& m : ms) {
+        CopyShape s;
+        s.outline = hullMoved(m, {0, 0});
+        s.raft = s.outline;
+        s.raft_reach = reach;
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+// The copies of ms[self] that `s` places: each one's rectangle inside the
+// plate's margin, and the least distance from a copy to any part or other copy.
+double leastCopyGap(const std::vector<TriangleMesh>& ms, std::size_t self, const CopySpots& s, const CopyOptions& o) {
+    std::vector<std::vector<Vec2>> copies;
+    for (const Vec2& d : s.moves) {
+        copies.push_back(hullMoved(ms[self], d));
+        for (const Vec2& q : copies.back()) {
+            CHECK(std::abs(q.x) <= o.plate_width / 2 - o.edge_margin + 1e-6);
+            CHECK(std::abs(q.y) <= o.plate_depth / 2 - o.edge_margin + 1e-6);
+        }
+    }
+    double least = 1e300;
+    for (std::size_t i = 0; i < copies.size(); ++i) {
+        for (const TriangleMesh& m : ms) least = std::min(least, hullGap(copies[i], hullMoved(m, {0, 0})));
+        for (std::size_t j = i + 1; j < copies.size(); ++j) least = std::min(least, hullGap(copies[i], copies[j]));
+    }
+    return least;
+}
+
+CopyOptions sixteenK() {
+    CopyOptions o;
+    o.plate_width = 211.68, o.plate_depth = 118.37, o.gap = 5, o.edge_margin = 3;
+    return o;
+}
+
+}  // namespace
+
+TEST_CASE("Copies: room between the parts and beside each counts, not only round them all", "[ops][copies]") {
+    const CopyOptions o = sixteenK();
+    // Two parts at opposite corners of an otherwise empty plate: the rectangle round
+    // both covers nearly all of it, yet most of the plate is clear.
+    {
+        const std::vector<TriangleMesh> ms{box(-95, -50, 0, -65, -30, 24), box(65, 30, 0, 95, 50, 24)};
+        const CopySpots s = copySpots(shapesOf(ms), 0, 3, o);
+        REQUIRE(s.moves.size() == 3);
+        CHECK(leastCopyGap(ms, 0, s, o) >= o.gap - 1e-9);
+        // The first goes right beside the part copied: as near as the gap lets it.
+        CHECK(std::hypot(s.moves[0].x, s.moves[0].y) == Approx(30 + o.gap));
+    }
+    // A small part at the edge beside two big ones (as in the job it was
+    // reported on): the plate in front of it and behind it is clear, though
+    // its neighbour is only just over the gap away.
+    {
+        const std::vector<TriangleMesh> ms{box(-96, -48.3, 0, -8, 48.3, 64), box(-2.8, -47.15, 0, 85.4, 47.15, 50),
+                                           box(90.55, -5.45, 0, 101.45, 5.45, 4)};
+        const CopySpots s = copySpots(shapesOf(ms), 2, 4, o);
+        REQUIRE(s.moves.size() == 4);
+        CHECK(leastCopyGap(ms, 2, s, o) >= o.gap - 1e-9);
+        for (const Vec2& d : s.moves) CHECK(d.x == 0);  // in line with it, in front and behind
+    }
+}
+
+TEST_CASE("Copies: a part lying askew is copied by its outline, not its rectangle", "[ops][copies]") {
+    // A bar 80 x 8 mm turned 30 degrees: its rectangle is 73 x 47 mm, but
+    // copies side by side need only its width and the gap between them.
+    const CopyOptions o = sixteenK();
+    const std::vector<TriangleMesh> ms{turnedBar(80, 8, 5, 30, {0, 0})};
+    const CopySpots s = copySpots(shapesOf(ms), 0, 4, o);
+    REQUIRE(s.moves.size() == 4);
+    CHECK(leastCopyGap(ms, 0, s, o) >= o.gap - 1e-9);
+    // The nearest is the next bar along, closer than a rectangle's width.
+    CHECK(std::hypot(s.moves[0].x, s.moves[0].y) < 30);
+}
+
+TEST_CASE("Copies: rafts that reach further than half the gap keep clear of each other", "[ops][copies]") {
+    CopyOptions o = sixteenK();
+    const std::vector<TriangleMesh> ms{box(-15, -10, 0, 15, 10, 10)};
+    for (const double reach : {0.0, 2.0, 4.0}) {
+        const CopySpots s = copySpots(shapesOf(ms, reach), 0, 6, o);
+        REQUIRE(s.moves.size() == 6);
+        const double least = leastCopyGap(ms, 0, s, o);
+        CHECK(least >= std::max(o.gap, 2 * reach) - 1e-9);
+        CHECK(least <= std::max(o.gap, 2 * reach) + o.step);  // and no further than that needs
+    }
+}
+
+TEST_CASE("Copies: never overlap, keep the gap and the margin, whatever the parts", "[ops][copies]") {
+    const CopyOptions o = sixteenK();
+    std::mt19937 rng(20261201);
+    std::uniform_real_distribution<double> u(0, 1);
+    double least = 1e300;
+    int made = 0;
+    for (int run = 0; run < 80; ++run) {
+        std::vector<TriangleMesh> ms;
+        const int n = 1 + run % 6;
+        for (int i = 0; i < n; ++i) {
+            const double w = 3 + 60 * u(rng), d = 3 + 40 * u(rng), deg = run % 3 == 0 ? 0.0 : 90 * u(rng);
+            ms.push_back(turnedBar(w, d, 10, deg, {(u(rng) - 0.5) * 180, (u(rng) - 0.5) * 90}));
+        }
+        const CopySpots s = copySpots(shapesOf(ms), 0, 1 + run % 9, o);
+        made += static_cast<int>(s.moves.size());
+        if (!s.moves.empty()) least = std::min(least, leastCopyGap(ms, 0, s, o));
+    }
+    CHECK(made > 150);
+    CHECK(least >= o.gap - 1e-9);
+}
+
+TEST_CASE("Copies: when none fits, whether moving the part or a bigger plate would make room", "[ops][copies]") {
+    const CopyOptions o = sixteenK();
+    // In the middle, 90 mm wide: no room either side, but two fit side by side.
+    {
+        const std::vector<TriangleMesh> ms{box(-45, -45, 0, 45, 45, 10)};
+        const CopySpots s = copySpots(shapesOf(ms), 0, 1, o);
+        CHECK(s.moves.empty());
+        CHECK(s.two_fit_alone);
+        CHECK(s.fit_if_moved);
+    }
+    // 120 mm wide: two never fit.
+    {
+        const std::vector<TriangleMesh> ms{box(-60, -45, 0, 60, 45, 10)};
+        const CopySpots s = copySpots(shapesOf(ms), 0, 1, o);
+        CHECK(s.moves.empty());
+        CHECK_FALSE(s.two_fit_alone);
+        CHECK_FALSE(s.fit_if_moved);
+    }
+    // Three 60 mm parts across the plate: the others leave no room for two of the middle one.
+    {
+        const std::vector<TriangleMesh> ms{box(-100, -50, 0, -40, 50, 10), box(-30, -50, 0, 30, 50, 10),
+                                           box(40, -50, 0, 100, 50, 10)};
+        const CopySpots s = copySpots(shapesOf(ms), 1, 1, o);
+        CHECK(s.moves.empty());
+        CHECK(s.two_fit_alone);
+        CHECK_FALSE(s.fit_if_moved);
+    }
+}
+
+TEST_CASE("Copies: the same answer every time", "[ops][copies]") {
+    const CopyOptions o = sixteenK();
+    const std::vector<TriangleMesh> ms{box(-60, -20, 0, -20, 20, 10), turnedBar(30, 12, 5, 20, {40, 10}),
+                                       box(70, -50, 0, 100, -30, 10)};
+    const CopySpots a = copySpots(shapesOf(ms, 2.3), 1, 12, o), b = copySpots(shapesOf(ms, 2.3), 1, 12, o);
+    REQUIRE(a.moves.size() == b.moves.size());
+    for (std::size_t i = 0; i < a.moves.size(); ++i) CHECK(a.moves[i] == b.moves[i]);
 }
 
 TEST_CASE("Nest: how long forty mixed parts take", "[.][bench][nest]") {

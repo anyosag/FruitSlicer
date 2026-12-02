@@ -7,11 +7,14 @@
 #include <map>
 #include <memory>
 
+#include "Arranging.h"
 #include "Format.h"
 #include "mesh/ModelLoad.h"
 #include "Supports.h"
 #include "ops/Arrange.h"
 #include "ops/MeshOps.h"
+#include "ops/CopyRoom.h"
+#include "ops/Nest.h"
 
 namespace gui {
 
@@ -40,11 +43,6 @@ fruit::Placement inPlace(const fruit::TriangleMesh& mesh, const fruit::Placement
     return p;
 }
 
-struct Region {
-    double x0, y0, x1, y1;  // where a footprint may lie, plate coordinates
-    int side;               // 0 left, 1 right, 2 front, 3 back: which side of the others it is on
-};
-
 }  // namespace
 
 std::string numberedName(const std::string& base_in, const std::vector<std::string>& taken) {
@@ -66,90 +64,70 @@ ToolReport duplicatePart(const Document& doc, PartsEdit& e, int copies, double g
     copies = std::clamp(copies, 1, kMaxCopies);
     r.wanted = copies;
     const Part& src = doc.part();
-    const fruit::PrinterProfile& pr = doc.printer;
     gap = std::max(0.0, gap);
-    double margin = 0;
-    fruit::BBox2 taken;
-    for (const Part& p : doc.parts()) {
-        taken.extend(p.footprintBox());
-        margin = std::max(margin, fruit::plateMargin(p.placement()));
-    }
-    const fruit::BBox2 mine = src.footprintBox();
-    const fruit::ops::Footprint fp{mine.size().x, mine.size().y};
-    const double hx = pr.build_x / 2 - margin, hy = pr.build_y / 2 - margin;
-    // The room left, as four strips round everything on the plate: left and
-    // right of it (full depth), in front of and behind it (between those).
-    // Each is filled by arrange, then its block is pushed up to the others.
-    std::vector<Region> regions = {{-hx, -hy, taken.min.x - gap, hy, 0},
-                                   {taken.max.x + gap, -hy, hx, hy, 1},
-                                   {std::max(-hx, taken.min.x), -hy, std::min(hx, taken.max.x), taken.min.y - gap, 2},
-                                   {std::max(-hx, taken.min.x), taken.max.y + gap, std::min(hx, taken.max.x), hy, 3}};
-    struct Fill {
-        Region reg;
-        std::vector<fruit::Vec2> centres;  // absolute, as many as fit
-    };
-    std::vector<Fill> fills;
-    for (const Region& g : regions) {
-        const double w = g.x1 - g.x0, d = g.y1 - g.y0;
-        if (w < fp.width || d < fp.depth) continue;
-        fruit::ops::ArrangeOptions o;
-        o.plate_width = w;
-        o.plate_depth = d;
-        o.gap = gap;
-        o.edge_margin = 0;
-        const fruit::ops::ArrangeResult a = fruit::ops::arrange(std::vector<fruit::ops::Footprint>(static_cast<std::size_t>(copies), fp), o);
-        Fill f{g, {}};
-        const fruit::Vec2 mid{(g.x0 + g.x1) / 2, (g.y0 + g.y1) / 2};
-        for (const auto& part : a.parts)
-            if (part.placed) f.centres.push_back(mid + part.centre);
-        if (!f.centres.empty()) fills.push_back(std::move(f));
-    }
-    std::stable_sort(fills.begin(), fills.end(), [](const Fill& a, const Fill& b) { return a.centres.size() > b.centres.size(); });
-    std::vector<fruit::Vec2> spots;
-    for (Fill& f : fills) {
-        const std::size_t take = std::min(f.centres.size(), static_cast<std::size_t>(copies) - spots.size());
-        if (take == 0) break;
-        f.centres.resize(take);
-        // Push the block up to what is on the plate, along the middle of it.
-        fruit::BBox2 blk;
-        for (const fruit::Vec2& c : f.centres) {
-            blk.extend(c - fruit::Vec2{fp.width, fp.depth} * 0.5);
-            blk.extend(c + fruit::Vec2{fp.width, fp.depth} * 0.5);
+    // Every part as it stands, seen from above: its outline, and its raft
+    // (where its supports' feet are, when they were made for the job as it
+    // is; else as far as a raft reaches past its outline).
+    bool fresh = false;
+    const std::vector<fruit::ops::NestPart> above = partsFromAbove(doc, fresh);
+    std::vector<fruit::ops::CopyShape> shapes;
+    for (std::size_t i = 0; i < above.size(); ++i) {
+        fruit::ops::CopyShape s;
+        s.outline = doc.parts()[i].footprint();
+        if (above[i].disks.empty()) {
+            s.raft = s.outline;
+            s.raft_reach = above[i].grow;  // 0 flat on the plate
+        } else {
+            std::vector<fruit::Vec2> pts = s.outline;
+            for (const fruit::ops::NestDisk& d : above[i].disks) {
+                pts.push_back(d.at);
+                s.raft_reach = std::max(s.raft_reach, d.radius);
+            }
+            s.raft = fruit::ops::convexHull(std::move(pts));
         }
-        fruit::Vec2 shift{0, 0};
-        const fruit::Vec2 mid = centreOf(taken), bm = centreOf(blk);
-        const Region& g = f.reg;
-        if (g.side == 0) shift = {(taken.min.x - gap) - blk.max.x, mid.y - bm.y};
-        else if (g.side == 1) shift = {(taken.max.x + gap) - blk.min.x, mid.y - bm.y};
-        else if (g.side == 2) shift = {mid.x - bm.x, (taken.min.y - gap) - blk.max.y};
-        else shift = {mid.x - bm.x, (taken.max.y + gap) - blk.min.y};
-        // Stay inside the region.
-        shift.x = std::clamp(shift.x, g.x0 - blk.min.x, g.x1 - blk.max.x);
-        shift.y = std::clamp(shift.y, g.y0 - blk.min.y, g.y1 - blk.max.y);
-        for (const fruit::Vec2& c : f.centres) spots.push_back(c + shift);
+        shapes.push_back(std::move(s));
     }
+    fruit::ops::CopyOptions o;
+    o.plate_width = doc.printer.build_x;
+    o.plate_depth = doc.printer.build_y;
+    o.edge_margin = fruit::plateMargin(src.placement());
+    o.gap = gap;
+    const int self = doc.partIndex(src.id());
+    const fruit::ops::CopySpots room =
+        self < 0 ? fruit::ops::CopySpots{} : fruit::ops::copySpots(shapes, static_cast<std::size_t>(self), copies, o);
     std::vector<std::string> names;
     for (const Part& p : doc.parts()) names.push_back(p.name());
     int last = -1;
-    for (const fruit::Vec2& c : spots) {
+    for (const fruit::Vec2& d : room.moves) {
         NewPart n{numberedName(src.name(), names), src.path(), src.shared(), src.placement()};
-        n.placement.offset = c;
+        n.placement.offset = src.placement().offset + d;
         names.push_back(n.name);
         last = e.add(std::move(n));
         ++r.done;
     }
     if (last >= 0) e.selected = last;
     r.changed = r.done > 0;
+    const std::string gap_words = strf("%g mm", gap);
     if (r.done == r.wanted)
         r.message = r.wanted == 1 ? "Made 1 copy. The other parts did not move."
                                   : "Made " + std::to_string(r.done) + " copies. The other parts did not move.";
-    else if (r.done == 0)
-        r.message = "No copy fitted: there is no room for one beside the other parts. Arrange can fit more, "
-                    "because it moves them.";
-    else
+    else if (r.done > 0)
         r.message = "Made " + std::to_string(r.done) + " of " + std::to_string(r.wanted) +
-                    " copies. There was no room for the other " + std::to_string(r.wanted - r.done) +
-                    " without moving the other parts. Arrange can fit more.";
+                    " copies: there is no clear spot left on the plate for the other " +
+                    std::to_string(r.wanted - r.done) +
+                    ". The other parts did not move. Arrange may make room for more, because it moves them.";
+    else if (!src.fit().fits_centred)
+        r.message = "No copy fitted: " + src.name() + " is bigger than the plate.";
+    else if (!room.two_fit_alone)
+        r.message = "No copy fitted: the plate is too small for two of " + src.name() + " (" +
+                    dims2(src.fit().size.x, src.fit().size.y) + " each, " + gap_words + " apart).";
+    else if (room.fit_if_moved)
+        r.message = "No copy fitted beside " + src.name() + " where it stands. There is room on the plate for it and "
+                    "a copy: move it to one side first, then make the copy.";
+    else
+        r.message = "No copy fitted: no clear spot on the plate is big enough for one (" +
+                    dims2(src.fit().size.x, src.fit().size.y) + ", " + gap_words +
+                    " from the other parts). The other parts did not move. Arrange may make room, because it moves them.";
     return r;
 }
 
