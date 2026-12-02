@@ -1899,6 +1899,24 @@ std::string describeCounts(const EditCounts& n) {
     return out;
 }
 
+int pickTip(const std::vector<fruit::SupportPoint>& tips,
+            const std::function<bool(const fruit::Vec3& at, float* x, float* y)>& to_screen, float x, float y,
+            float reach, const std::function<bool(const fruit::Vec3& at)>& hidden) {
+    int best = -1;
+    float best_d = reach * reach;
+    for (std::size_t i = 0; i < tips.size(); ++i) {
+        float sx = 0, sy = 0;
+        if (!to_screen(tips[i].pos, &sx, &sy)) continue;
+        const float d = (sx - x) * (sx - x) + (sy - y) * (sy - y);
+        // Cheapest first: the model is asked only about a tip near enough to be picked.
+        if (d >= best_d) continue;
+        if (hidden && hidden(tips[i].pos)) continue;
+        best_d = d;
+        best = static_cast<int>(i);
+    }
+    return best;
+}
+
 namespace {
 
 // The same tips, exactly: every field the tree reads, and the rest.

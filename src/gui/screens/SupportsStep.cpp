@@ -1390,17 +1390,17 @@ void supportsOverlay(App& app, Document& doc, ImVec2 origin, ImVec2 size, const 
                         ImGui::IsWindowHovered();
     if (fresh && inside && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 9 &&
         !ImGui::IsAnyItemHovered()) {
-        int best = -1;
-        float best_d = 14 * 14;
-        for (std::size_t i = 0; i < tips.size(); ++i) {
-            ImVec2 q;
-            if (!project(tips[i].pos, &q)) continue;
-            const float d = (q.x - m.x) * (q.x - m.x) + (q.y - m.y) * (q.y - m.y);
-            if (d < best_d) {
-                best_d = d;
-                best = static_cast<int>(i);
-            }
-        }
+        // The nearest tip that can be seen: one with the model in front of it is not picked.
+        const int best = pickTip(
+            tips,
+            [&](const fruit::Vec3& p, float* x, float* y) {
+                ImVec2 q;
+                if (!project(p, &q)) return false;
+                *x = q.x;
+                *y = q.y;
+                return true;
+            },
+            m.x, m.y, 14, [&](const fruit::Vec3& p) { return app.hiddenFromCamera(p); });
         app.selectTip(best);
     }
 }

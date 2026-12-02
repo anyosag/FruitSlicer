@@ -13,6 +13,7 @@
 #include "Document.h"
 #include "ProcessTemp.h"
 #include "Supports.h"
+#include "mesh/AabbTree.h"
 #include "mesh/Primitives.h"
 #include "mesh/StlIO.h"
 
@@ -712,6 +713,45 @@ TEST_CASE("Tip edits: when the tips are planned again, the planner works around 
     CHECK(tipsNear(back.points, t0.apply(edits[0].at), kDeletedZone, true) == 0);
     CHECK(tipsNear(back.points, t0.apply(edits[1].at), 0.45, false) == 1);
     CHECK(tipsNear(back.points, t0.apply(edits[2].at), 0.45, false) == 1);
+}
+
+TEST_CASE("Tip edits: a click picks the nearest tip that can be seen, not one behind the model", "[gui][supports]") {
+    // A slab; one tip on its top, one on its underside right below it, one on the underside a little way off. Seen
+    // from above or from below (a flat view: the screen is x, y), the model is in front of one side's tips.
+    const fruit::TriangleMesh slab = fruit::makeBox({-10, -10, 0}, {10, 10, 2});
+    const fruit::AabbTree tree(slab);
+    const auto tip = [](double x, double y, double z) {
+        fruit::SupportPoint p;
+        p.pos = {x, y, z};
+        return p;
+    };
+    const std::vector<fruit::SupportPoint> tips{tip(0, 0, 0), tip(0, 0, 2), tip(1, 0, 0)};
+    const auto screen = [](const fruit::Vec3& at, float* x, float* y) {
+        *x = static_cast<float>(at.x);
+        *y = static_cast<float>(at.y);
+        return true;
+    };
+    // The model in front of a tip, from a camera far above (+1) or far below (-1) looking along z.
+    const auto hiddenFrom = [&](double side) {
+        return [&tree, side](const fruit::Vec3& at) {
+            const fruit::Vec3 eye{at.x, at.y, side * 1000};
+            const double len = fruit::norm(at - eye);
+            return tree.anyHit(eye, (at - eye) / len, len - 0.05);
+        };
+    };
+    // From above: the underside is behind the slab. The tip on top is picked, though the one below is as near.
+    CHECK(pickTip(tips, screen, 0, 0, 12, hiddenFrom(+1)) == 1);
+    // Only the two underside tips: both are behind the slab from above, so nothing is picked.
+    CHECK(pickTip({tips[0], tips[2]}, screen, 0.2f, 0, 12, hiddenFrom(+1)) == -1);
+    // From below: the underside tips can be seen, the top one is behind the slab; the nearer underside one wins.
+    CHECK(pickTip(tips, screen, 0.2f, 0, 12, hiddenFrom(-1)) == 0);
+    CHECK(pickTip(tips, screen, 0.9f, 0, 12, hiddenFrom(-1)) == 2);
+    // A tip behind the model nearest the click does not hide a farther one that can be seen, and none out of reach
+    // is picked.
+    CHECK(pickTip({tips[0], tip(5, 0, 2)}, screen, 0, 0, 12, hiddenFrom(+1)) == 1);
+    CHECK(pickTip({tips[0], tip(5, 0, 2)}, screen, 0, 0, 4, hiddenFrom(+1)) == -1);
+    // With nothing said about the model, the nearest is picked as it always was.
+    CHECK(pickTip(tips, screen, 0.9f, 0, 12, nullptr) == 2);
 }
 
 TEST_CASE("Supports: a tip built smaller than planned, or a little way off, shows as built and says why",

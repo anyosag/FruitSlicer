@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -599,6 +600,14 @@ struct EditCounts {
 };
 EditCounts countEdits(const std::vector<TipEdit>& edits);
 std::string describeCounts(const EditCounts& n);
+
+// The tip a click at (`x`, `y`) on the view picks: the nearest of the tips that land within `reach` pixels of it,
+// leaving out any the model is in front of (`hidden`, given a tip's place in printer coordinates: a tip behind the
+// model can't be seen, so it can't be clicked). `to_screen` puts a point on the screen, false when it can't be (behind
+// the camera). -1 when none.
+int pickTip(const std::vector<fruit::SupportPoint>& tips,
+            const std::function<bool(const fruit::Vec3& at, float* x, float* y)>& to_screen, float x, float y,
+            float reach, const std::function<bool(const fruit::Vec3& at)>& hidden);
 
 // How Generating supports shares its bar out: the plan to kPlanShare of the
 // making, then the trees, their shapes and the checks; with the loop that

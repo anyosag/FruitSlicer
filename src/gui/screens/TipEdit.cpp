@@ -203,19 +203,18 @@ void tipEditOverlay(App& app, Document& doc, ImVec2 origin, ImVec2 size, const f
         app.camera().ray(nx, ny, size.x / std::max(1.0f, size.y), &o, &d);
         return app.pickModel({o.x, o.y, o.z}, {d.x, d.y, d.z}, pos, normal);
     };
+    // The tip nearest the mouse that can be seen: one with the model in front of it is not picked.
     auto nearestTip = [&]() {
-        int best = -1;
-        float best_d = 12 * 12;
-        for (std::size_t i = 0; i < tips.size(); ++i) {
-            ImVec2 q;
-            if (!project(tips[i].pos, &q)) continue;
-            const float d = (q.x - m.x) * (q.x - m.x) + (q.y - m.y) * (q.y - m.y);
-            if (d < best_d) {
-                best_d = d;
-                best = static_cast<int>(i);
-            }
-        }
-        return best;
+        return pickTip(
+            tips,
+            [&](const fruit::Vec3& p, float* x, float* y) {
+                ImVec2 q;
+                if (!project(p, &q)) return false;
+                *x = q.x;
+                *y = q.y;
+                return true;
+            },
+            m.x, m.y, 12, [&](const fruit::Vec3& p) { return app.hiddenFromCamera(p); });
     };
     int& drag = app.draggingTip();
     if (app.tipTool() == App::TipTool::Select) {
