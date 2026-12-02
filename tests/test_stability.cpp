@@ -5,6 +5,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "mesh/Primitives.h"
 #include "stability/Stability.h"
@@ -134,6 +139,36 @@ TEST_CASE("the chance curve: nothing at no load, half at 1, sharper with a highe
         CHECK(breakChance(u, 7) > last);
         last = breakChance(u, 7);
     }
+}
+
+TEST_CASE("the replay's progress: every step moves the bar, none takes it to the end early", "[stability]") {
+    // Building the parts used to report the whole of the replay's stretch: the pulls, the pull layer by layer and
+    // the replays (nearly all the time) never moved the bar. A 6 mm slab held 2 mm up by one support under its
+    // middle: the support's joint to it is what the replays break. (Its reports come one at a time.)
+    Build b(80);
+    b.support(0, 40, rect(-0.5, -0.5, 0.5, 0.5));
+    b.part(40, 80, rect(-3, -3, 3, 3));
+    StabilityInput in;
+    in.print = &b.print;
+    in.model = &b.model;
+    in.tips.push_back({{0, 0, 2.0}, 1.0});
+    std::vector<std::pair<std::string, double>> seen;
+    analyzeStability(in, StabilityConfig{}, JobControl([&](std::string_view stage, double f) {
+                         seen.emplace_back(std::string(stage), f);
+                     }));
+    REQUIRE_FALSE(seen.empty());
+    std::map<std::string, double> first;
+    std::set<double> replays;
+    for (std::size_t i = 0; i < seen.size(); ++i) {
+        if (i > 0) CHECK(seen[i].second >= seen[i - 1].second);
+        first.emplace(seen[i].first, seen[i].second);
+        if (seen[i].first == "replays") replays.insert(seen[i].second);
+    }
+    REQUIRE(first.count("stress"));
+    REQUIRE(first.count("replays"));
+    CHECK(first.at("stress") < 0.8);
+    CHECK(first.at("replays") < 0.99);
+    CHECK(replays.size() >= 3);
 }
 
 TEST_CASE("a straight column carries each layer's pull at exactly the pull per mm²", "[stability]") {

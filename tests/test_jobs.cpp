@@ -16,7 +16,6 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
-#include <map>
 #include <set>
 #include <string>
 #include <system_error>
@@ -50,7 +49,6 @@
 #include "mesh/Primitives.h"
 #include "mesh/StlIO.h"
 #include "printer/PrinterProfile.h"
-#include "stability/Stability.h"
 #include "support/OrientationSearch.h"
 #include "support/PointGenerator.h"
 #include "support/SupportTree.h"
@@ -316,41 +314,6 @@ TEST_CASE("point generation: every step moves the bar, none takes it to the end 
         CHECK(*placing.begin() < 0.1);  // the layers start near the start of the bar...
         CHECK(placing.size() >= 8);     // ...and move it as they go
     }
-}
-
-TEST_CASE("print replay: every step moves the bar, none takes it to the end early", "[jobs]") {
-    // Building the parts used to report the whole of the replay's stretch: the pulls, the pull layer by layer and
-    // the replays (nearly all the time) never moved the bar. A 6 mm slab held 2 mm up by one support under its
-    // middle: the support's joint to it is what the replays break.
-    const auto square = [](double half) {
-        return Path{toPoint({-half, -half}), toPoint({half, -half}), toPoint({half, half}), toPoint({-half, half})};
-    };
-    LayerStack print, model;
-    for (LayerStack* s : {&print, &model}) {
-        s->layer_height = 0.05;
-        s->slices.resize(80);
-        for (int L = 0; L < 80; ++L) s->sample_z.push_back((L + 0.5) * 0.05);
-    }
-    for (int L = 0; L < 40; ++L) print.slices[static_cast<size_t>(L)] = {square(0.5)};
-    for (int L = 40; L < 80; ++L) print.slices[static_cast<size_t>(L)] = model.slices[static_cast<size_t>(L)] = {square(3)};
-    StabilityInput in;
-    in.print = &print;
-    in.model = &model;
-    in.tips.push_back({{0, 0, 2.0}, 1.0});
-    Recorder rec;
-    analyzeStability(in, StabilityConfig{}, JobControl(rec.sink()));
-    CHECK(rec.monotonic());
-    std::map<std::string, double> first;
-    std::set<double> replays;
-    for (const auto& [stage, f] : rec.seen) {
-        first.emplace(stage, f);
-        if (stage == "replays") replays.insert(f);
-    }
-    REQUIRE(first.count("stress"));
-    REQUIRE(first.count("replays"));
-    CHECK(first.at("stress") < 0.8);
-    CHECK(first.at("replays") < 0.99);
-    CHECK(replays.size() >= 3);
 }
 
 TEST_CASE("orientation search: same results on 1 or many threads; finalists keep their points", "[jobs]") {
