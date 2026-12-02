@@ -7,6 +7,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "Arranging.h"
 #include "Collisions.h"
@@ -361,6 +365,30 @@ TEST_CASE("Names for copies", "[gui][parts-tools]") {
     CHECK(numberedName("bracket 2", {"bracket", "bracket 2"}) == "bracket 3");
     CHECK(numberedName("bracket", {"bracket", "bracket 2", "bracket 3"}) == "bracket 4");
     CHECK(numberedName("part A", {"part A"}) == "part A 2");
+}
+
+TEST_CASE("Collisions: the bar goes by each step's work, and moves while a big part is made a solid",
+          "[gui][collisions]") {
+    // A box of 12 triangles, then a ball of many thousands far from it: making the ball a solid is nearly all the
+    // work. With each part an equal stretch, the bar stood at 15 % while the ball was made, then went through the
+    // pairs (here none to look at) to the end.
+    const auto doc = jobOf({partOf(box(10, 10, 10), "small", {-40, 0}),
+                            partOf(fruit::makeSphere({0, 0, 10}, 10, 160), "big", {40, 0})});
+    REQUIRE(doc->parts()[1].placed().faceCount() > 10000);
+    std::vector<std::pair<std::string, double>> seen;
+    const CollisionReport r = checkCollisions(*doc, 2.0, fruit::JobControl([&](std::string_view stage, double f) {
+                                                  seen.emplace_back(std::string(stage), f);
+                                              }));
+    CHECK(r.clear());
+    REQUIRE_FALSE(seen.empty());
+    std::set<double> solid;
+    for (std::size_t i = 0; i < seen.size(); ++i) {
+        if (i > 0) CHECK(seen[i].second >= seen[i - 1].second);
+        if (seen[i].first == "solid") solid.insert(seen[i].second);
+    }
+    REQUIRE(solid.size() >= 4);  // two steps inside the making of each
+    CHECK(*solid.begin() < 0.01);  // the box: next to nothing
+    CHECK(*solid.rbegin() > 0.4);  // the ball: the bar moves while it is made
 }
 
 TEST_CASE("Collisions: overlapping, close and clear pairs", "[gui][collisions]") {

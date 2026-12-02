@@ -956,6 +956,22 @@ tests/         unit/, models/ (procedural generators), golden/ (metric snapshots
   for 1.9 s of 21 s at most. On a copy of the user's job in the app,
   Counting tips (44 s on a busy Mac) never stood still for more than 1.2 s.
   Tips and supports are the same as before.
+
+  Then two more bars, found on the same job. **Opening it** stood at 95 % for
+  9 s of 28 s: making the supports ends with checks run side by side, the
+  whole print's (which reported) and, per part, its dropped tips and what
+  holds it on the raft (each about a planning pass, reporting nothing). They
+  now fill the check's stretch together (`shares`, each by its layers'
+  crossings, the print's at a tenth of that a crossing), and the stretches
+  of making the supports follow what it takes reopening that job (the trees
+  2 % of the time, the checks 80 %): the trees to 35 % of the bar, the meshes
+  to 45 %, the checks the rest. Now its longest still is 1.0 s of 12 s.
+  **Checking the parts** stood at 7 % for 98 % of its time: every part had
+  an equal stretch, and making the mold a solid was nearly all the work. The
+  bar now goes by each step's triangles (a pair near enough to look at about
+  twice both parts' making; one far apart nothing), using `JobControl::steps`,
+  and a solid reports after its weld and its check; Manifold's own half
+  can't report (0.2 s on the mold, 1 s or so on a busy Mac).
 - **Quick controls named for what they set (2026-11-13).** The Supports
   panel had three five-stop sliders named after outcomes (Hold, Amount,
   Sturdiness). Measured through the app's own logic on seven placements:

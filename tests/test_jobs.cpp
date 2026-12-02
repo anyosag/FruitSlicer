@@ -193,6 +193,31 @@ TEST_CASE("job control: work side by side fills the bar together, not at the pac
     CHECK(many.seen.back().second == Approx(1.0));
 }
 
+TEST_CASE("job control: steps one after another each take their weight's share of the bar", "[jobs]") {
+    Recorder rec;
+    JobControl ctl(rec.sink());
+    const std::vector<JobControl> s = ctl.sub(0.2, 1.0, "outer").steps({1.0, 0.0, 3.0});
+    REQUIRE(s.size() == 3);
+    s[0].report("a", 1.0);
+    CHECK(rec.seen.back().second == Approx(0.2 + 0.8 * 0.25));
+    s[1].report("b", 1.0);  // no work: no stretch of its own
+    CHECK(rec.seen.back().second == Approx(0.2 + 0.8 * 0.25));
+    s[2].sub(0.0, 1.0, "inner").report("c", 0.5);
+    CHECK(rec.seen.back().first == "outer|inner|c");
+    CHECK(rec.seen.back().second == Approx(0.2 + 0.8 * (0.25 + 0.75 * 0.5)));
+    s[2].report("c", 1.0);
+    CHECK(rec.seen.back().second == Approx(1.0));
+    CHECK(rec.monotonic());
+    // No weights above 0: equal steps; the cancel flag is the parent's.
+    Recorder z;
+    JobControl zc(z.sink());
+    const std::vector<JobControl> e = zc.steps({0.0, 0.0, 0.0, 0.0});
+    e[1].report("e", 1.0);
+    CHECK(z.seen.back().second == Approx(0.5));
+    zc.cancel();
+    CHECK_THROWS_AS(e[3].check(), Cancelled);
+}
+
 TEST_CASE("worker threads: the first exception reaches the caller, nothing terminates", "[jobs]") {
     std::atomic<int> started{0};
     CHECK_THROWS_WITH(runThreads(6,

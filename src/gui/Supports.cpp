@@ -1400,38 +1400,26 @@ PlanOn planOn(const Document& doc, std::size_t i, const std::shared_ptr<const Ho
     return on;
 }
 
-// About how much planning each part asks for, to share the bar out between
-// them: how many layers its triangles cross, all told (slicing it, and the
-// planner's work on each layer, go with that). Measured on a job's parts, a
-// mold of 330,000 triangles took 4 times as long as its lid of 12,600, and
-// crossed 7 times as many layers; parts sharing the bar equally, the bar
-// waited at the end of the mold's share for most of the time.
-std::vector<double> planningWork(const Document& doc, const std::shared_ptr<const HollowPlan>& hollow) {
-    std::vector<double> work;
-    for (std::size_t i = 0; i < doc.partCount(); ++i) {
-        const fruit::TriangleMesh& m = *planOn(doc, i, hollow).mesh;
-        double w = 0;
-        for (const fruit::Face& f : m.faces) {
-            const double a = m.vertices[f[0]].z, b = m.vertices[f[1]].z, c = m.vertices[f[2]].z;
-            w += (std::max({a, b, c}) - std::min({a, b, c})) / kLayerHeight + 1;
-        }
-        work.push_back(w);
+// How many layers a mesh's triangles cross, all told: about how much work
+// slicing it is, and what the planner does layer by layer.
+double layerCrossings(const fruit::TriangleMesh& m) {
+    double w = 0;
+    for (const fruit::Face& f : m.faces) {
+        const double a = m.vertices[f[0]].z, b = m.vertices[f[1]].z, c = m.vertices[f[2]].z;
+        w += (std::max({a, b, c}) - std::min({a, b, c})) / kLayerHeight + 1;
     }
-    return work;
+    return w;
 }
 
-// Where each part's stretch of the bar begins and ends, in the parts' order,
-// by the work each asks for (equal stretches when there is none to go by).
-std::vector<std::pair<double, double>> stretches(const std::vector<double>& work) {
-    const double total = std::accumulate(work.begin(), work.end(), 0.0);
-    std::vector<std::pair<double, double>> out;
-    double at = 0;
-    for (const double w : work) {
-        const double share = total > 0 ? w / total : 1.0 / static_cast<double>(work.size());
-        out.push_back({at, std::min(1.0, at + share)});
-        at += share;
-    }
-    return out;
+// About how much planning each part asks for, to share the bar out between
+// them (layerCrossings). Measured on a job's parts, a mold of 330,000
+// triangles took 4 times as long as its lid of 12,600, and crossed 7 times as
+// many layers; parts sharing the bar equally, the bar waited at the end of the
+// mold's share for most of the time.
+std::vector<double> planningWork(const Document& doc, const std::shared_ptr<const HollowPlan>& hollow) {
+    std::vector<double> work;
+    for (std::size_t i = 0; i < doc.partCount(); ++i) work.push_back(layerCrossings(*planOn(doc, i, hollow).mesh));
+    return work;
 }
 
 fruit::Placement standing(bool on_plate) {
@@ -1563,7 +1551,7 @@ JobPlan planJob(const Document& doc, const SupportSetup& s, const std::vector<fr
     if (known)
         for (std::size_t i = 0; i < n; ++i)
             if (known->count(doc.parts()[i].id())) work[i] = 0;
-    const auto at = stretches(work);
+    const std::vector<fruit::JobControl> by_part = rest.steps(work);
     for (std::size_t i = 0; i < n; ++i) {
         const int id = doc.parts()[i].id();
         if (known)
@@ -1572,8 +1560,7 @@ JobPlan planJob(const Document& doc, const SupportSetup& s, const std::vector<fr
                 continue;
             }
         out[id] = planStops(doc, planOn(doc, i, hollow), choicesOn(s, rafts, id), visible,
-                            rest.sub(at[i].first, at[i].second, n > 1 ? strf("part %zu/%zu", i + 1, n) : std::string()),
-                            edits, hollow);
+                            by_part[i].sub(0, 1, n > 1 ? strf("part %zu/%zu", i + 1, n) : std::string()), edits, hollow);
     }
     return out;
 }
@@ -1592,13 +1579,13 @@ std::map<int, TipCounts> partTipCounts(const Document& doc, const SupportSetup& 
     doc.placed();
     const std::size_t n = doc.partCount();
     // Each part's stretch of the bar by the planning it asks for, and in it the stops together.
-    const auto at = stretches(planningWork(doc, hollow));
+    const std::vector<fruit::JobControl> by_part = rest.steps(planningWork(doc, hollow));
     for (std::size_t i = 0; i < n; ++i) {
         const int id = doc.parts()[i].id();
         const PlanOn on = planOn(doc, i, hollow);
         const SupportChoices c = choicesOn(s, rafts, id);
         const std::vector<fruit::JobControl> each =
-            rest.sub(at[i].first, at[i].second, n > 1 ? strf("part %zu/%zu", i + 1, n) : std::string()).shares(kQuickStops);
+            by_part[i].sub(0, 1, n > 1 ? strf("part %zu/%zu", i + 1, n) : std::string()).shares(kQuickStops);
         const SupportPlan* made = nullptr;
         if (known)
             if (const auto it = known->find(id); it != known->end()) made = &it->second;
@@ -2052,6 +2039,12 @@ std::string partNames(const Document& doc, const std::vector<int>& ids) {
 
 }  // namespace
 
+// Where each step of making the supports ends on its bar: the model's details, the trees, the meshes, then the
+// checks. Measured opening a job (a mold of 330,000 triangles, its lid and two nuts; 12 s): the details 9 % of the
+// time, the trees 2 %, the meshes 9 %, the checks 80 % (a planning pass on a part for each check of its tips). With
+// no tips to check, the checks are the whole print's alone, and the end of the bar goes quicker.
+constexpr double kModelSlicedAt = 0.07, kDetailsAt = 0.08, kTreesAt = 0.35, kMeshesAt = 0.45;
+
 SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPlan plans,
                               const std::vector<TipEdit>& edits, const fruit::JobControl& ctl, RebuildCache* cache) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -2085,7 +2078,7 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
         if (!r.hollow) r.hollow = m.plan.hollow;
     }
 
-    // The trees. Progress as generate() reports it: the trees from 0.55, the check from 0.85.
+    // The trees (their stretch of the bar: kDetailsAt to kTreesAt).
     const double min_raft =
         fruit::minRaftThickness(doc.printer.bottom_layers, doc.printer.transition_layers, kLayerHeight);
     // `keep`: the part's tree as last built, used again if its tips and raft are as they were then, and kept.
@@ -2124,13 +2117,13 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
     else if (n > 0) {
         const fruit::SupportConfig& c0 = made[0].cfg;
         const fruit::TreeConfig& t0 = made[0].tc;
-        const fruit::LayerStack ls = fruit::sliceModel(doc.placed(), c0.layer_height, nullptr, 0, ctl.sub(0, 0.04));
+        const fruit::LayerStack ls = fruit::sliceModel(doc.placed(), c0.layer_height, nullptr, 0, ctl.sub(0, kModelSlicedAt));
         // What the model's own layers hold, for the supports' resin (the print's layers less these): cut as
         // the check after making cuts them.
         model_mm3 = c0.layer_height == kLayerHeight
                         ? fruit::layersVolume(ls)
                         : fruit::layersVolume(fruit::sliceModel(doc.placed(), kLayerHeight, nullptr, 0, ctl.silent()));
-        fruit::DetailMap map = fruit::DetailMap::build(ls, c0.detail_width, c0.detail_mouth_depth, ctl.sub(0.04, 0.05));
+        fruit::DetailMap map = fruit::DetailMap::build(ls, c0.detail_width, c0.detail_mouth_depth, ctl.sub(kModelSlicedAt, kDetailsAt));
         // Holes in parts that stand on the plate, through the bottom layers, where a foot standing in one would
         // fill more than half of it: one foot at its full width with the bottom layers' gap on each side, twice.
         // Wider holes may hold feet, at that gap.
@@ -2152,7 +2145,7 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
     // Their stretch of the bar together, each part's tree counting by its tips.
     std::vector<double> tips(n);
     for (std::size_t i = 0; i < n; ++i) tips[i] = static_cast<double>(made[i].plan.points.size()) + 1;
-    const std::vector<fruit::JobControl> trees = ctl.sub(0.05, 0.55).shares(tips);
+    const std::vector<fruit::JobControl> trees = ctl.sub(kDetailsAt, kTreesAt).shares(tips);
     fruit::parallelFor(n, static_cast<unsigned>(n), [&](std::size_t i) {
         reused[i] = build(made[i], trees[i], keep[i]);
         kept_tree[i] = keep[i] != nullptr;
@@ -2299,7 +2292,7 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
         }
     }
 
-    ctl.step("mesh", 0.55);
+    ctl.step("mesh", kTreesAt);
     // The tips, the trees and the meshes, part by part in the job's order;
     // each shared raft once, after the last of its parts.
     const auto shared = [&](const Making& m) {
@@ -2416,7 +2409,7 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
         }
     }
 
-    ctl.step("check", 0.67);
+    ctl.step("check", kMeshesAt);
     // The checks below each read the supports as built and nothing else, so
     // they run side by side; each says what it found as it did one by one.
     // Each part's: tips the tree could not build (what only they held has
@@ -2458,32 +2451,45 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
     // With no raft, what starts inside the bottom layers stands on the plate, as the planner has it.
     const double plate_holds = !on_plate.empty() ? made.front().cfg.plate_hold_height : 0.0;
     const std::size_t tasks = 2 * n + 1;
+    // A part's tree as kept: what it holds was checked then.
+    const auto kept = [&](std::size_t i) { return usable[i] && keep[i]->checked; };
+    // Their stretch of the bar together, each by the work it asks for: a check of a part's tips is about a planning
+    // pass on the part (layerCrossings), the check of the whole print a slicing of the model with its supports and
+    // its islands, which the planner's own timings put at about a tenth of that a crossing. (The tips' checks used
+    // to report nothing: the bar stood where the print's check had taken it, 9 s of 28 s opening a mold's job.)
+    std::vector<double> work(tasks, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+        const double pass = layerCrossings(*made[i].on.mesh);
+        if (!kept(i) && made[i].tree.dropped_points > 0) work[i] = pass;
+        if (!kept(i) && !checks[i].tied.empty()) work[n + i] = pass;
+    }
+    work[2 * n] = 0.1 * layerCrossings(r.mesh);
+    const std::vector<fruit::JobControl> each = ctl.sub(kMeshesAt, 1.0, "check").shares(work);
     fruit::parallelFor(tasks, static_cast<unsigned>(std::min<std::size_t>(tasks, 8)), [&](std::size_t which) {
-        // A part's tree as kept: what it holds was checked then.
-        const auto kept = [&](std::size_t i) { return usable[i] && keep[i]->checked; };
         if (which < n) {
             const Making& m = made[which];
             PartCheck& pc = checks[which];
             if (kept(which)) pc.drops = keep[which]->drops;
             else if (m.tree.dropped_points > 0)
-                pc.drops = fruit::checkDroppedTips(*m.on.mesh, m.cfg, pc.built, pc.dropped, pc.po, ctl.silent());
+                pc.drops = fruit::checkDroppedTips(*m.on.mesh, m.cfg, pc.built, pc.dropped, pc.po, each[which]);
         } else if (which < 2 * n) {
             const Making& m = made[which - n];
             PartCheck& pc = checks[which - n];
             if (kept(which - n)) pc.short_from_raft = keep[which - n]->short_from_raft;
             else if (!pc.tied.empty())
-                pc.short_from_raft = fruit::layersShortOfRaftHold(*m.on.mesh, m.cfg, pc.from_raft, pc.tied, pc.po, ctl.silent());
+                pc.short_from_raft =
+                    fruit::layersShortOfRaftHold(*m.on.mesh, m.cfg, pc.from_raft, pc.tied, pc.po, each[which]);
         } else if (r.hollow) {
             // The hollowed model's own layers with the supports': nothing floats.
             const fruit::LayerStack print = fruit::unionLayers(
-                *r.hollow->layers, fruit::sliceModel(r.mesh, kLayerHeight, nullptr, 0, ctl.sub(0.67, 0.9, "check")));
+                *r.hollow->layers, fruit::sliceModel(r.mesh, kLayerHeight, nullptr, 0, each[which].sub(0, 0.7)));
             r.validation = fruit::validateLayers(print, r.cfg.link_grow, r.cfg.absorb_island_area, pixel,
-                                                 ctl.sub(0.9, 1.0, "check"), plate_holds);
+                                                 each[which].sub(0.7, 1.0), plate_holds);
         } else {
             r.validation = fruit::validateSupported(doc.placed(), r.mesh, kLayerHeight, r.cfg.link_grow,
-                                                    r.cfg.absorb_island_area, pixel, ctl.sub(0.67, 1.0, "check"),
-                                                    plate_holds);
+                                                    r.cfg.absorb_island_area, pixel, each[which], plate_holds);
         }
+        each[which].report("check", 1);  // (one with nothing to do reports nothing of its own)
     });
     for (std::size_t i = 0; i < n; ++i)
         if (usable[i] && !keep[i]->checked) {

@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/JobControl.h"
 #include "geometry/BBox.h"
 #include "mesh/TriangleMesh.h"
 
@@ -29,8 +30,9 @@ public:
     Solid() = default;
     // Welds vertices (1e-6 mm), turns a wholly inside-out mesh round, and
     // checks that it is a closed solid. If not, valid() is false and
-    // message() says why.
-    explicit Solid(const TriangleMesh& mesh);
+    // message() says why. Reports stage "solid" after each of those steps
+    // (Manifold's own part, the last half, it can't report from).
+    explicit Solid(const TriangleMesh& mesh, const JobControl& ctl = JobControl::none());
 
     bool valid() const { return valid_; }
     // Why it is not valid, or a note about what was changed (e.g. "its faces

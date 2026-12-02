@@ -81,16 +81,38 @@ JobControl JobControl::sub(double begin, double end, std::string_view label) con
 
 JobControl JobControl::silent() const { return JobControl(s_, begin_, end_, true, labels_, group_, share_); }
 
+namespace {
+
+// Each weight's part of the whole (they add up to 1): equal parts when no weight is above 0.
+std::vector<double> partsOf(const std::vector<double>& weights) {
+    const auto usable = [](double w) { return std::isfinite(w) && w > 0 ? w : 0.0; };
+    double total = 0;
+    for (const double w : weights) total += usable(w);
+    std::vector<double> out;
+    out.reserve(weights.size());
+    for (const double w : weights) out.push_back(total > 0 ? usable(w) / total : 1.0 / static_cast<double>(weights.size()));
+    return out;
+}
+
+}  // namespace
+
+std::vector<JobControl> JobControl::steps(const std::vector<double>& weights) const {
+    std::vector<JobControl> out;
+    out.reserve(weights.size());
+    double at = 0;
+    for (const double part : partsOf(weights)) {
+        out.push_back(sub(at, std::min(1.0, at + part)));
+        at += part;
+    }
+    return out;
+}
+
 std::vector<JobControl> JobControl::shares(std::size_t n) const { return shares(std::vector<double>(n, 1.0)); }
 
 std::vector<JobControl> JobControl::shares(const std::vector<double>& weights) const {
     auto g = std::make_shared<Group>();
     g->parent = *this;
-    const auto usable = [](double w) { return std::isfinite(w) && w > 0 ? w : 0.0; };
-    double total = 0;
-    for (const double w : weights) total += usable(w);
-    for (const double w : weights)
-        g->weight.push_back(total > 0 ? usable(w) / total : 1.0 / static_cast<double>(weights.size()));
+    g->weight = partsOf(weights);
     g->done.assign(weights.size(), 0.0);
     std::vector<JobControl> out;
     out.reserve(weights.size());

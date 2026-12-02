@@ -92,13 +92,17 @@ std::string whyNotSolid(const TriangleMesh& mesh) {
     return whyNotSolidWelded(m);
 }
 
-Solid::Solid(const TriangleMesh& mesh) {
+Solid::Solid(const TriangleMesh& mesh, const JobControl& ctl) {
+    // (Measured on a mold of 330,000 triangles: welding takes about a quarter of the time, checking it a quarter,
+    // and Manifold the rest.)
     TriangleMesh m = mesh;
     m.weld();
+    ctl.step("solid", 0.25);
     if (std::string why = whyNotSolidWelded(m); !why.empty()) {
         message_ = std::move(why);
         return;
     }
+    ctl.step("solid", 0.5);
     std::string note;
     if (m.volume() < 0) {
         for (Face& f : m.faces) std::swap(f[1], f[2]);

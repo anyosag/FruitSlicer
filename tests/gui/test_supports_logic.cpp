@@ -9,6 +9,9 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "Document.h"
 #include "ProcessTemp.h"
@@ -69,6 +72,28 @@ TEST_CASE("Supports: a ceiling out of the raft's reach is held from the model, a
             CHECK_FALSE(c.ok);
         }
     CHECK(said);
+}
+
+TEST_CASE("Supports: the checks of each part's tips move the bar as they go", "[gui][supports][slow]") {
+    // Supports that stand on the model: what holds the print on the raft is checked part by part, about a planning
+    // pass each. Those checks reported nothing: the bar stood where the check of the whole print had taken it (9 s
+    // of 28 s, opening a job with a mold of 330,000 triangles). Now they fill the check's stretch with it.
+    const auto doc = sidewaysCap();
+    std::vector<std::pair<std::string, double>> seen;
+    const SupportResult r = generate(*doc, SupportChoices{}, {}, fruit::JobControl([&](std::string_view stage, double f) {
+                                         seen.emplace_back(std::string(stage), f);
+                                     }));
+    REQUIRE(r.on_model > 0);
+    std::size_t tips_check = 0;
+    for (std::size_t i = 0; i < seen.size(); ++i) {
+        if (i > 0) CHECK(seen[i].second >= seen[i - 1].second);
+        // (The planner's own stage, from a pass under the check's label: the whole print's check slices and finds
+        // islands only.)
+        if (seen[i].first.rfind("make|check|", 0) == 0 && seen[i].first.size() >= 6 &&
+            seen[i].first.compare(seen[i].first.size() - 6, 6, "points") == 0)
+            ++tips_check;
+    }
+    CHECK(tips_check >= 3);
 }
 
 TEST_CASE("Supports: faces only dropped tips held block saving and show where", "[gui][supports][slow]") {

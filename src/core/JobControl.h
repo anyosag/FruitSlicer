@@ -68,6 +68,10 @@ public:
     // has nothing to do reports 1. Stages and labels go through as reported.
     std::vector<JobControl> shares(std::size_t n) const;
     std::vector<JobControl> shares(const std::vector<double>& weights) const;
+    // For work done one piece after another: one child per piece, in order,
+    // each covering its share of this control's range by its weight (equal
+    // shares when no weight is above 0), so a long piece is a long stretch.
+    std::vector<JobControl> steps(const std::vector<double>& weights) const;
 
 private:
     struct Shared;
