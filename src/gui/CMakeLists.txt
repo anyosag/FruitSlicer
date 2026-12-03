@@ -96,6 +96,7 @@ set(app_sources
   Placing.cpp
   Measure.cpp
   Plates.cpp
+  PlateMarks.cpp
   Preferences.cpp
   RaftPresets.cpp
   RaftPreview.cpp

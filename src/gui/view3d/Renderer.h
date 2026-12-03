@@ -70,6 +70,18 @@ public:
     void setCut(const float plane[4], const std::vector<CapGroup>& cap, int key);
     void clearCut();
 
+    // The plate's own marks (PlateMarks.h): groups of triangles lying flat
+    // beside it (x, y, z per corner, printer coordinates), each in one colour
+    // (0xRRGGBB), drawn with the plate and, like its grid, fainter from
+    // below. A group is for a camera above the plate, below it, or both.
+    // Uploaded when `key` changes.
+    struct PlateMark {
+        unsigned rgb = 0;
+        std::vector<float> triangles;
+        bool above = true, below = true;
+    };
+    void setPlateMarks(const std::vector<PlateMark>& marks, int key);
+
     // A `w` × `h` picture in colour `rgb` (0xRRGGBB) with `alpha` as its
     // coverage, for the UI to show; free it with freeTexture.
     unsigned uploadMask(int w, int h, const std::vector<unsigned char>& alpha, unsigned rgb);
@@ -124,6 +136,15 @@ private:
     std::vector<Cap> cap_;
     int cap_key_ = -1;
     void destroyCap();
+    struct Mark {
+        unsigned vao = 0, vbo = 0;
+        int count = 0;  // corners
+        unsigned rgb = 0;
+        bool above = true, below = true;
+    };
+    std::vector<Mark> marks_;
+    int marks_key_ = -1;
+    void destroyMarks();
     double overhang_deg_ = 0;
     unsigned fbo_ms_ = 0, rb_color_ = 0, rb_depth_ = 0;  // multisampled target
     unsigned fbo_ = 0, tex_ = 0, rb_depth_plain_ = 0;    // resolved target

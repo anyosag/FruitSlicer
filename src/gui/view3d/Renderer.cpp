@@ -126,6 +126,7 @@ Renderer::~Renderer() {
     clearModels();
     clearExtras();
     destroyCap();
+    destroyMarks();
     glDeleteProgram(mesh_prog_);
     glDeleteProgram(line_prog_);
     if (fbo_ms_) glDeleteFramebuffers(1, &fbo_ms_);
@@ -158,6 +159,19 @@ void upload(unsigned& vao, unsigned& vbo, unsigned& ibo, const std::vector<float
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(idx.size() * sizeof(unsigned)), idx.data(),
                  GL_STATIC_DRAW);
+    glBindVertexArray(0);
+}
+
+// Plain triangles (x, y, z per corner, not indexed), for glDrawArrays.
+void uploadFlat(unsigned& vao, unsigned& vbo, const std::vector<float>& triangles) {
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(triangles.size() * sizeof(float)), triangles.data(),
+                 GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
     glBindVertexArray(0);
 }
 
@@ -289,17 +303,7 @@ void Renderer::setCut(const float plane[4], const std::vector<CapGroup>& cap, in
         Cap c;
         c.rgb = g.rgb;
         c.count = static_cast<int>(g.triangles.size() / 3);
-        if (c.count > 0) {
-            glGenVertexArrays(1, &c.vao);
-            glBindVertexArray(c.vao);
-            glGenBuffers(1, &c.vbo);
-            glBindBuffer(GL_ARRAY_BUFFER, c.vbo);
-            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(g.triangles.size() * sizeof(float)),
-                         g.triangles.data(), GL_STATIC_DRAW);
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
-            glBindVertexArray(0);
-        }
+        if (c.count > 0) uploadFlat(c.vao, c.vbo, g.triangles);
         cap_.push_back(c);
     }
     cap_key_ = key;
@@ -308,6 +312,30 @@ void Renderer::setCut(const float plane[4], const std::vector<CapGroup>& cap, in
 void Renderer::clearCut() {
     cut_ = false;
     destroyCap();
+}
+
+void Renderer::destroyMarks() {
+    for (Mark& m : marks_) {
+        if (m.vao) glDeleteVertexArrays(1, &m.vao);
+        if (m.vbo) glDeleteBuffers(1, &m.vbo);
+    }
+    marks_.clear();
+    marks_key_ = -1;
+}
+
+void Renderer::setPlateMarks(const std::vector<PlateMark>& marks, int key) {
+    if (key == marks_key_) return;
+    destroyMarks();
+    for (const PlateMark& p : marks) {
+        Mark m;
+        m.rgb = p.rgb;
+        m.above = p.above;
+        m.below = p.below;
+        m.count = static_cast<int>(p.triangles.size() / 3);
+        if (m.count > 0) uploadFlat(m.vao, m.vbo, p.triangles);
+        marks_.push_back(m);
+    }
+    marks_key_ = key;
 }
 
 void Renderer::setExtraStyle(std::size_t i, unsigned rgb, bool visible, bool paint, float alpha, bool xray) {
@@ -451,6 +479,14 @@ unsigned Renderer::render(int w, int h, const Camera& cam, int msaa_samples) {
     glUniform4f(glGetUniformLocation(line_prog_, "uColor"), g * 0x2E / 255.0f, g * 0x34 / 255.0f, g * 0x3F / 255.0f, 1);
     glBindVertexArray(plate_lines_.vao);
     glDrawElements(GL_LINES, plate_lines_.count, GL_UNSIGNED_INT, nullptr);
+    // The plate's marks beside it (which side is the front, the vat's hinge), fainter from below as the grid is.
+    for (const Mark& mk : marks_) {
+        if (!mk.vao || !(from_below ? mk.below : mk.above)) continue;
+        rgb(mk.rgb, c);
+        glUniform4f(glGetUniformLocation(line_prog_, "uColor"), g * c[0], g * c[1], g * c[2], 1);
+        glBindVertexArray(mk.vao);
+        glDrawArrays(GL_TRIANGLES, 0, mk.count);
+    }
     // Model, and what stands on it, cut away on one side of the plane.
     if (cut_) {
         glUseProgram(mesh_prog_);

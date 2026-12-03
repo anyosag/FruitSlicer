@@ -1072,6 +1072,9 @@ private:
     fruit::Vec3 cut_mid_;                        // on the cut
     std::vector<Renderer::CapGroup> cut_cap_;
     int cut_key_ = 0;
+    // The plate's marks (the front, the vat's hinge): built again only when the hinge side changes.
+    void syncPlateMarks();
+    int plate_marks_key_ = -1;  // -1: not built; else 0 for no hinge, 1 + the side
     fruit::TriangleMesh detail_mesh_;  // the slots and holes no support went into (the Why view)
     // No-tip zones on the model: yours (patches on a face, or a ball), and what the app keeps clear (drain holes).
     fruit::TriangleMesh zone_mesh_, kept_mesh_;

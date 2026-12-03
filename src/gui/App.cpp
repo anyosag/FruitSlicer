@@ -10,6 +10,8 @@
 #include <cmath>
 #include <ctime>
 #include <cctype>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 
@@ -34,12 +36,17 @@
 #include "Icons.h"
 #include "Log.h"
 #include "Measure.h"
+#include "PlateMarks.h"
 #include "Setup.h"
 #include "Theme.h"
 #include "Widgets.h"
 #include "platform/Platform.h"
 #include "screens/JobParts.h"
 #include "screens/Screens.h"
+
+// The UI's Inter SemiBold, embedded with the app (Theme.cpp).
+extern const std::uint8_t kFontInter_semibold[];
+extern const std::size_t kFontInter_semibold_size;
 
 namespace gui {
 
@@ -2740,7 +2747,17 @@ void App::syncHollowScene() {
     hollow_hover_ = -1;  // set again by the row under the pointer, next frame
 }
 
+void App::syncPlateMarks() {
+    const std::optional<fruit::HingeSide> hinge = printer_setup_.hinge;
+    const int key = hinge ? 1 + static_cast<int>(*hinge) : 0;
+    if (key == plate_marks_key_) return;
+    // The words in the view's own semibold, which holds up better than the regular lying far off on the plate.
+    renderer_.setPlateMarks(plateMarks(printer_, hinge, {kFontInter_semibold, kFontInter_semibold_size}), key);
+    plate_marks_key_ = key;
+}
+
 void App::syncScene() {
+    syncPlateMarks();
     renderer_.setOverhangTint(0);
     // Every part. With several, the ones not selected are a shade darker.
     // The Model step shows where the repair patched each mesh; where it is

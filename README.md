@@ -211,7 +211,9 @@ fix to every print file from then on (the warnings then go away). The
 **Printer** page shows the printer, the orientation in use and the side the
 tilting vat hinges on; once the orientation is confirmed, supports get up to
 +25 % hold on the side away from the hinge. Both are kept between launches in
-`settings.json` in the app's data folder.
+`settings.json` in the app's data folder. The 3D view writes "Front" beside
+the plate's front edge and, once the hinge side is set, draws the hinge as an
+orange bar along its edge, so the plate on screen lines up with the printer.
 
 The first launch runs **setup**: the printer, the print settings of the resin
 new jobs start with (from a SatelLite `.goo`, whose header FruitSlicer keeps a
