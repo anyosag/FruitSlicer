@@ -42,10 +42,14 @@ void savePrinterSetup(const std::string& file, const PrinterSetup& s);
 // The hinge as people pick it, looking at the printer from the front.
 enum class HingeChoice { Back, Left, Right, Front };
 const char* hingeLabel(HingeChoice c);
-// Plate side for each choice: left −X, right +X, back +Y, front −Y. This
-// takes the plate's axes as SatelLite shows them, seen from the front: the
-// reason the extra hold waits for a confirmed orientation. A wrong guess
-// adds hold on the wrong side; it never removes any.
+// Plate side for each choice: back +Y, front −Y, left +X, right −X. The
+// print hangs upside down under the plate, so at the printer the plate the
+// 3D view draws is turned over left to right: front and back stay, left and
+// right swap. Prints on the 16K showed it (December 2026): a part put by
+// "Front" printed at the front, with left and right switched. The axes are
+// SatelLite's, which is why the extra hold waits for a confirmed
+// orientation. A wrong side adds hold where it isn't needed; it never
+// removes any.
 fruit::HingeSide plateSide(HingeChoice c);
 std::optional<HingeChoice> hingeChoice(const std::optional<fruit::HingeSide>& s);
 

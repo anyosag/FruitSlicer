@@ -314,7 +314,9 @@ void addGenOptions(CLI::App* cmd, GenCli& g) {
     cmd->add_option("--profile", g.profile, "Resin profile from `fruitslicer fit`");
     cmd->add_option("--critical-angle", g.critical_angle,
                     "Surfaces leaning more than this from vertical need support (deg)");
-    cmd->add_option("--hinge", g.hinge, "Side of the tilting vat's hinge on the plate: +x, -x, +y or -y")
+    cmd->add_option("--hinge", g.hinge,
+                    "Side of the tilting vat's hinge on the plate: +x, -x, +y or -y. Facing the printer, -y is the "
+                    "front and +x the left (the print hangs upside down)")
         ->check(CLI::IsMember({"+x", "-x", "+y", "-y"}));
     cmd->add_option("--peel-bias", g.peel_bias,
                     "Extra peel demand on the side far from the hinge (default 0.25 with --hinge; UNVERIFIED size)");

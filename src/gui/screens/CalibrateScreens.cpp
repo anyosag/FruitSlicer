@@ -558,6 +558,13 @@ void printer(App& app) {
     ImGui::Dummy(ImVec2(0, 4));
     hingePicker(app, ImGui::GetContentRegionAvail().x);
     ImGui::Dummy(ImVec2(0, 2));
+    // The 3D view draws the plate with the parts standing on it; the printer holds it turned over left to right.
+    if (const auto side = hingeChoice(ps.hinge); side == HingeChoice::Left || side == HingeChoice::Right)
+        text(strf("The 3D view draws it along the plate's %s edge: the print hangs upside down, so left and right "
+                  "swap.",
+                  *side == HingeChoice::Left ? "right" : "left")
+                 .c_str(),
+             fonts().regular, size::Help, col::TextSecondary, true);
     const bool on = ps.orientation_confirmed && ps.hinge;
     text(on ? "On: up to +25 % hold on the far side. The right amount hasn't been measured."
             : "Up to +25 % hold on the far side. The right amount hasn't been measured, and it stays off until the "

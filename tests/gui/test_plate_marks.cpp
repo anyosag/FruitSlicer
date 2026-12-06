@@ -130,20 +130,20 @@ TEST_CASE("Plate marks: the hinge is a bar along the edge the Printer page names
                 CHECK(word.y0 == Approx(kHy + bar_out + kPlateMarkGap).margin(0.01));
                 CHECK(word.cx() == Approx(0).margin(0.01));
                 break;
-            case HingeChoice::Left:
-                CHECK(bar.x1 == Approx(-kHx - bar_in).margin(0.01));
-                CHECK(bar.x0 == Approx(-kHx - bar_out).margin(0.01));
-                CHECK(bar.y0 == Approx(-kHy + bar_end).margin(0.01));
-                CHECK(bar.y1 == Approx(kHy - bar_end).margin(0.01));
-                CHECK(word.x1 == Approx(-kHx - bar_out - kPlateMarkGap).margin(0.01));
-                CHECK(word.cy() == Approx(0).margin(0.01));
-                break;
-            case HingeChoice::Right:
+            case HingeChoice::Left:  // the printer's left is the plate's +X: the print hangs upside down
                 CHECK(bar.x0 == Approx(kHx + bar_in).margin(0.01));
                 CHECK(bar.x1 == Approx(kHx + bar_out).margin(0.01));
                 CHECK(bar.y0 == Approx(-kHy + bar_end).margin(0.01));
                 CHECK(bar.y1 == Approx(kHy - bar_end).margin(0.01));
                 CHECK(word.x0 == Approx(kHx + bar_out + kPlateMarkGap).margin(0.01));
+                CHECK(word.cy() == Approx(0).margin(0.01));
+                break;
+            case HingeChoice::Right:  // and its right the plate's −X
+                CHECK(bar.x1 == Approx(-kHx - bar_in).margin(0.01));
+                CHECK(bar.x0 == Approx(-kHx - bar_out).margin(0.01));
+                CHECK(bar.y0 == Approx(-kHy + bar_end).margin(0.01));
+                CHECK(bar.y1 == Approx(kHy - bar_end).margin(0.01));
+                CHECK(word.x1 == Approx(-kHx - bar_out - kPlateMarkGap).margin(0.01));
                 CHECK(word.cy() == Approx(0).margin(0.01));
                 break;
             case HingeChoice::Front:  // the bar, "Hinge", then "Front" furthest out

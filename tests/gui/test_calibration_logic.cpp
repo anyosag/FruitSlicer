@@ -5,6 +5,8 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <string>
 
 #include "ProcessTemp.h"
 #include "Calibration.h"
@@ -96,11 +98,49 @@ TEST_CASE("Printer setup: kept between launches; the hinge as people pick it", "
     std::ofstream(file) << "{ broken";
     CHECK(loadPrinterSetup(file) == PrinterSetup{});
 
-    CHECK(plateSide(HingeChoice::Left) == fruit::HingeSide::MinusX);
-    CHECK(plateSide(HingeChoice::Right) == fruit::HingeSide::PlusX);
+    // Facing the printer. The print hangs upside down under the plate: front and back stay, left and right swap.
+    CHECK(plateSide(HingeChoice::Left) == fruit::HingeSide::PlusX);
+    CHECK(plateSide(HingeChoice::Right) == fruit::HingeSide::MinusX);
     CHECK(plateSide(HingeChoice::Back) == fruit::HingeSide::PlusY);
     CHECK(plateSide(HingeChoice::Front) == fruit::HingeSide::MinusY);
     for (HingeChoice c : {HingeChoice::Back, HingeChoice::Left, HingeChoice::Right, HingeChoice::Front})
         CHECK(hingeChoice(plateSide(c)) == c);
     CHECK_FALSE(hingeChoice(std::nullopt).has_value());
+}
+
+TEST_CASE("Printer setup: a side hinge saved before version 2 stays the side that was picked", "[gui][calibration]") {
+    const auto file = (dir() / "data_v1" / "settings.json").string();
+    std::filesystem::create_directories(dir() / "data_v1");
+    const auto hingeIn = [&](const char* json_text) {
+        std::ofstream(file) << json_text;
+        return loadPrinterSetup(file).hinge;
+    };
+    // A file without a version saved Left as -x and Right as +x; back and front are as they were.
+    CHECK(hingeIn(R"({"hinge": "-x"})") == plateSide(HingeChoice::Left));
+    CHECK(hingeIn(R"({"hinge": "+x"})") == plateSide(HingeChoice::Right));
+    CHECK(hingeIn(R"({"hinge": "+y"})") == plateSide(HingeChoice::Back));
+    CHECK(hingeIn(R"({"hinge": "-y"})") == plateSide(HingeChoice::Front));
+    CHECK_FALSE(hingeIn(R"({"setup_done": true})").has_value());
+    // Version 2 is read as written.
+    CHECK(hingeIn(R"({"version": 2, "hinge": "+x"})") == fruit::HingeSide::PlusX);
+    CHECK(hingeIn(R"({"version": 2, "hinge": "-x"})") == fruit::HingeSide::MinusX);
+
+    // Everything else in an old file is read as before.
+    std::ofstream(file) << R"({"hinge": "-x", "orientation": {"checked_with": "f_satellite.goo", "confirmed": true,
+                              "flip_x": false, "flip_y": true}, "resin": "my-resin", "setup_done": true})";
+    PrinterSetup old = loadPrinterSetup(file);
+    CHECK(old.hinge == plateSide(HingeChoice::Left));
+    CHECK(old.orientation_confirmed);
+    CHECK_FALSE(old.flip_x);
+    CHECK(old.flip_y);
+    CHECK(old.checked_with == "f_satellite.goo");
+    CHECK(old.resin == "my-resin");
+    CHECK(old.setup_done);
+
+    // Saving writes the version, so the side is turned only once.
+    savePrinterSetup(file, old);
+    std::ifstream in(file);
+    const std::string saved((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK_THAT(saved, ContainsSubstring("\"version\": 2"));
+    CHECK(loadPrinterSetup(file) == old);
 }

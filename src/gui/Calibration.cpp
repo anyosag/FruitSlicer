@@ -21,6 +21,15 @@ namespace gui {
 
 using nlohmann::json;
 
+namespace {
+
+// settings.json's version. 2 (December 2026): a hinge on the printer's left is the plate's +X. A file without a
+// version took the printer's left for −X, the side the 3D view draws on the left: its side hinge is read turned
+// left to right, so it stays the side that was picked.
+constexpr int kSettingsVersion = 2;
+
+}  // namespace
+
 PrinterSetup loadPrinterSetup(const std::string& file) {
     PrinterSetup s;
     std::ifstream in(file);
@@ -35,6 +44,11 @@ PrinterSetup loadPrinterSetup(const std::string& file) {
             s.checked_with = o.value("checked_with", std::string());
         }
         if (j.contains("hinge") && j["hinge"].is_string()) s.hinge = fruit::parseHinge(j["hinge"].get<std::string>());
+        const int version = j.contains("version") && j["version"].is_number_integer() ? j["version"].get<int>() : 1;
+        if (s.hinge && version < 2) {
+            if (*s.hinge == fruit::HingeSide::PlusX) s.hinge = fruit::HingeSide::MinusX;
+            else if (*s.hinge == fruit::HingeSide::MinusX) s.hinge = fruit::HingeSide::PlusX;
+        }
         s.setup_done = j.value("setup_done", false);
         s.resin = j.value("resin", std::string());
         // An earlier version's "print_defaults" become a resin (firstResins).
@@ -46,6 +60,7 @@ PrinterSetup loadPrinterSetup(const std::string& file) {
 
 void savePrinterSetup(const std::string& file, const PrinterSetup& s) {
     json j;
+    j["version"] = kSettingsVersion;
     j["orientation"] = {{"confirmed", s.orientation_confirmed},
                         {"flip_x", s.flip_x},
                         {"flip_y", s.flip_y},
@@ -77,8 +92,8 @@ const char* hingeLabel(HingeChoice c) {
 fruit::HingeSide plateSide(HingeChoice c) {
     switch (c) {
         case HingeChoice::Back: return fruit::HingeSide::PlusY;
-        case HingeChoice::Left: return fruit::HingeSide::MinusX;
-        case HingeChoice::Right: return fruit::HingeSide::PlusX;
+        case HingeChoice::Left: return fruit::HingeSide::PlusX;
+        case HingeChoice::Right: return fruit::HingeSide::MinusX;
         case HingeChoice::Front: return fruit::HingeSide::MinusY;
     }
     return fruit::HingeSide::PlusX;

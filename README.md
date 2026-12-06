@@ -213,7 +213,9 @@ tilting vat hinges on; once the orientation is confirmed, supports get up to
 +25 % hold on the side away from the hinge. Both are kept between launches in
 `settings.json` in the app's data folder. The 3D view writes "Front" beside
 the plate's front edge and, once the hinge side is set, draws the hinge as an
-orange bar along its edge, so the plate on screen lines up with the printer.
+orange bar along its edge. Front and back line up with the printer, but left
+and right swap: the print hangs upside down under the plate, so a hinge on the
+printer's left runs along the plate's right edge on screen.
 
 The first launch runs **setup**: the printer, the print settings of the resin
 new jobs start with (from a SatelLite `.goo`, whose header FruitSlicer keeps a
@@ -656,7 +658,9 @@ Safety checks and options:
   between them below the braces. The pillars, brace and raft would form a
   loop around it, and the supports could not come off (PrusaSlicer #14594).
 - **`--hinge ±x|±y`.** Tells FruitSlicer which side of the plate the tilting
-  vat's hinge is on. Peel stress is highest on the far side (Wu 2016), so tips
+  vat's hinge is on. Facing the printer, −y is the front and +x the left: the
+  print hangs upside down, so left and right are the other way round from the
+  plate on screen. Peel stress is highest on the far side (Wu 2016), so tips
   there carry extra demand (`--peel-bias`, default 0.25; the right value is
   unmeasured).
 - **`--on-plate`.** Prints flat-backed parts standing on the build plate, with
