@@ -39,6 +39,8 @@ public:
     const std::vector<DetailRegion>& regions() const { return regions_; }
     // The slots themselves, without the mouths below them.
     std::size_t slotCount() const;
+    // Layers whose closing came out smaller than the layer, even simplified more: they gave no slots.
+    std::size_t unclosedLayers() const { return unclosed_; }
     // Whether a disc of radius `r` around `p` (in plan, at height p.z)
     // reaches into a detail; one of `except` (region indices, sorted) does
     // not count.
@@ -58,6 +60,7 @@ public:
 
 private:
     std::vector<DetailRegion> regions_;
+    std::size_t unclosed_ = 0;
     double z_base_ = 0;
     std::vector<std::vector<int>> by_z_;  // 1 mm bands of height → regions in them
     void index();

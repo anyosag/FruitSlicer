@@ -65,23 +65,49 @@ DetailMap DetailMap::build(const LayerStack& layers, double width, double depth,
     // and the slots (simplified).
     std::vector<Paths> closed(n);
     std::vector<ExPolygons> gaps(n);
-    std::atomic<std::size_t> done{0};
+    std::atomic<std::size_t> done{0}, unclosed{0};
     parallelFor(n, 0, [&](std::size_t L) {
         ctl.check();
         const Paths& S = layers.slices[L];
         if (S.empty()) return;
-        closed[L] = offset(offset(S, h, 0.005), -h, 0.005);
-        for (const ExPolygon& g0 : toExPolygons(difference(closed[L], S))) {
+        // Closed over its slots: grown by h and shrunk back. Simplified first: on a layer with tens of
+        // thousands of vertices (a perforated sheet) the shrinking takes tens of seconds and comes
+        // back smaller than the layer. A closing holds all it closes (less what simplifying took off),
+        // so one that doesn't is tried again with a coarser simplifying, and at last left out.
+        Paths model;  // the layer as the gaps are cut from, and measured against
+        double perimeters = 0;
+        for (const Path& p : S) perimeters += perimeter(p);
+        bool closes = false;
+        for (const double tol : {0.005, 0.01, 0.02}) {
+            model = simplify(S, tol);
+            closed[L] = offset(offset(model, h, 0.005), -h, 0.005);
+            if (area(closed[L]) >= area(S) - tol * perimeters - 0.01) {
+                closes = true;
+                break;
+            }
+        }
+        if (!closes) {  // the layer as it is: no slots here, and the layer above's mouths start from its outline
+            closed[L] = model = S;
+            ++unclosed;
+        }
+        // Each outline's box once, so each gap takes only the outlines near it.
+        std::vector<BBox2> boxes;
+        for (const Path& p : model) boxes.push_back(bbox(p));
+        for (const ExPolygon& g0 : toExPolygons(difference(closed[L], model))) {
             if (g0.area() < 0.01) continue;
             BBox2 b = g0.bbox();
             b.min.x -= 0.1, b.min.y -= 0.1, b.max.x += 0.1, b.max.y += 0.1;
-            const Paths near = intersection(S, Paths{Path{toPoint(b.min), toPoint({b.max.x, b.min.y}), toPoint(b.max),
-                                                          toPoint({b.min.x, b.max.y})}});
+            Paths nearby;
+            for (std::size_t i = 0; i < model.size(); ++i)
+                if (boxes[i].overlaps(b)) nearby.push_back(model[i]);
+            const Paths near = intersection(nearby, Paths{Path{toPoint(b.min), toPoint({b.max.x, b.min.y}), toPoint(b.max),
+                                                               toPoint({b.min.x, b.max.y})}});
             if (modelShare(g0, near) < 0.62) continue;
             for (const ExPolygon& g : toExPolygons(simplify(g0.toPaths(), 0.005))) gaps[L].push_back(g);
         }
         if ((++done & 63) == 0) ctl.report("details", 0.9 * static_cast<double>(done) / static_cast<double>(n));
     });
+    m.unclosed_ = unclosed;
     // Then joined up the layers: a slot is one region for as long as its
     // outline stays within kDrift of where it started; where it opens
     // downwards (over neither the model nor a slot of the layer below), the

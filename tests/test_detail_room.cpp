@@ -4,9 +4,11 @@
 // spot with the most room (TreeConfig::wanted_gap), not the first that keeps
 // the gap.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <memory>
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include "layers/LayerStack.h"
@@ -43,6 +45,27 @@ double pillarGap(const AabbTree& tree, const Pillar& P) {
     for (double z = P.bottom; z <= P.top - 0.5; z += 0.1)
         gap = std::min(gap, tree.distanceBelow({P.xy.x, P.xy.y, z}, 10.0) - P.diameter / 2);
     return gap;
+}
+
+// A sheet `w` × `d` mm with a hole for each of `holes` (points), each `r` mm in radius and drawn with `n`
+// vertices, as `layers` identical layers (the slices of a model, made without slicing one).
+LayerStack sheetLayers(double w, double d, const std::vector<Vec2>& holes, double r, int n, int layers = 3) {
+    Paths S{{toPoint({0, 0}), toPoint({w, 0}), toPoint({w, d}), toPoint({0, d})}};
+    for (const Vec2& c : holes) {
+        Path h;  // clockwise
+        for (int i = 0; i < n; ++i) {
+            const double a = -2 * kPi * i / n;
+            h.push_back(toPoint({c.x + r * std::cos(a), c.y + r * std::sin(a)}));
+        }
+        S.push_back(h);
+    }
+    LayerStack ls;
+    ls.layer_height = 0.05;
+    for (int i = 0; i < layers; ++i) {
+        ls.sample_z.push_back((i + 0.5) * ls.layer_height);
+        ls.slices.push_back(S);
+    }
+    return ls;
 }
 
 }  // namespace
@@ -318,4 +341,61 @@ TEST_CASE("by the plate, no support stands in a hole a foot would mostly fill; a
         if (w < limit) CHECK_FALSE(in_hole);  // it stands somewhere else (here: on the model)
         else CHECK(in_hole);                  // room for a foot with its gap: straight down, in the hole
     }
+}
+
+TEST_CASE("a perforated sheet is closed over its holes, and they are found as slots", "[details]") {
+    // 18 × 18 holes of 0.6 mm across, 200 vertices each (as an STL of round holes slices): 65 000 vertices a layer.
+    std::vector<Vec2> holes;
+    for (int i = 0; i < 18; ++i)
+        for (int j = 0; j < 18; ++j) holes.push_back({1.5 + 1.2 * i, 1.5 + 1.2 * j});
+    const LayerStack ls = sheetLayers(23.4, 23.4, holes, 0.3, 200);
+    const auto t0 = std::chrono::steady_clock::now();
+    const DetailMap d = DetailMap::build(ls, 2.0, 0);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(secs < 20);  // the closing of each layer took half a minute, and came back smaller than the sheet
+    CHECK(d.unclosedLayers() == 0);
+    CHECK(d.slotCount() == holes.size());  // one region for each hole, all three layers
+    for (const DetailRegion& r : d.regions()) {
+        CHECK(r.shape.area() == Catch::Approx(kPi * 0.09).epsilon(0.03));
+        CHECK(r.z1 - r.z0 == Catch::Approx(0.15).margin(1e-6));
+    }
+}
+
+TEST_CASE("each gap is measured against the outlines near it only, with the same regions", "[details]") {
+    // 60 slots 0.6 × 6 mm in a row, and, in a hole 12 mm wide in the same sheet, an island with a slot:
+    // outlines that lie inside another's box, or nowhere near a gap.
+    LayerStack ls;
+    ls.layer_height = 0.05;
+    Paths S{{toPoint({0, 0}), toPoint({100, 0}), toPoint({100, 40}), toPoint({0, 40})}};
+    auto rect = [](double x0, double y0, double x1, double y1, bool hole) {
+        Path p{toPoint({x0, y0}), toPoint({x1, y0}), toPoint({x1, y1}), toPoint({x0, y1})};
+        if (hole) std::reverse(p.begin(), p.end());
+        return p;
+    };
+    for (int i = 0; i < 60; ++i) S.push_back(rect(1 + 1.6 * i, 2, 1.6 + 1.6 * i, 8, true));
+    S.push_back(rect(30, 15, 42, 35, true));  // a wide hole (no slot)...
+    S.push_back(rect(33, 20, 39, 30, false));  // ...with an island...
+    S.push_back(rect(35.7, 22, 36.3, 28, true));  // ...with a slot in it
+    for (int i = 0; i < 3; ++i) {
+        ls.sample_z.push_back((i + 0.5) * ls.layer_height);
+        ls.slices.push_back(S);
+    }
+    const DetailMap d = DetailMap::build(ls, 2.0, 0);
+    CHECK(d.unclosedLayers() == 0);
+    CHECK(d.slotCount() == 61);
+    std::size_t in_row = 0, in_island = 0;
+    for (const DetailRegion& r : d.regions()) {
+        CHECK(r.shape.area() == Catch::Approx(r.box.size().x * r.box.size().y).epsilon(0.01));
+        if (r.box.max.y < 10) {
+            ++in_row;
+            CHECK(r.box.size().x == Catch::Approx(0.6).margin(0.01));
+            CHECK(r.box.size().y == Catch::Approx(6).margin(0.01));
+        } else {
+            ++in_island;
+            CHECK(r.box.min.x == Catch::Approx(35.7).margin(0.01));
+            CHECK(r.box.max.y == Catch::Approx(28).margin(0.01));
+        }
+    }
+    CHECK(in_row == 60);
+    CHECK(in_island == 1);
 }

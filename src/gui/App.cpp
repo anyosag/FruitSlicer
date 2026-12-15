@@ -1251,6 +1251,10 @@ void App::installSupports(const std::shared_ptr<Document>& d, std::shared_ptr<co
               " pillars, " + strf("%.2f ml of resin (%.2f ml added up piece by piece)", s.result->support_ml,
                                   s.result->support_sum_ml) +
               " in " + std::to_string(s.result->seconds) + " s");
+    // Layers whose slots couldn't be found (the closing came out smaller than the layer): none of them kept tips out.
+    if (s.result->details && s.result->details->unclosedLayers() > 0)
+        log::info("supports: " + std::to_string(s.result->details->unclosedLayers()) +
+                  " layer(s) of fine detail could not be closed over their slots; no slots were found on them");
 }
 
 bool App::SupportInputs::operator==(const SupportInputs& o) const {
