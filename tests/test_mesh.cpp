@@ -3,6 +3,9 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -111,6 +114,98 @@ TEST_CASE("AABB ray casts and closest points", "[mesh]") {
     const ClosestPoint cp = tree.closest({5, 5, 12});
     CHECK(cp.distance == Approx(2));
     CHECK(localThickness(tree, {5, 5, 0}, {0, 0, -1}) == Approx(10).epsilon(1e-6));
+}
+
+namespace {
+
+// The first hit by testing every face (Moller-Trumbore), as raycast should find.
+double bruteRay(const TriangleMesh& m, const Vec3& o, const Vec3& d, double t_max, double t_min, int32_t& face) {
+    double best = t_max;
+    face = -1;
+    for (size_t i = 0; i < m.faces.size(); ++i) {
+        const Vec3 &a = m.vertices[m.faces[i][0]], &b = m.vertices[m.faces[i][1]], &c = m.vertices[m.faces[i][2]];
+        const Vec3 e1 = b - a, e2 = c - a, p = cross(d, e2);
+        const double det = dot(e1, p);
+        if (std::abs(det) < 1e-14) continue;
+        const Vec3 q0 = o - a;
+        const double u = dot(q0, p) / det;
+        if (u < 0 || u > 1) continue;
+        const Vec3 q = cross(q0, e1);
+        const double v = dot(d, q) / det;
+        if (v < 0 || u + v > 1) continue;
+        const double t = dot(e2, q) / det;
+        if (t > t_min && t <= best) {
+            best = t;
+            face = static_cast<int32_t>(i);
+        }
+    }
+    return face >= 0 ? best : -1;
+}
+
+TriangleMesh rayTestMesh() {
+    TriangleMesh m = makeSphere({0, 0, 5}, 4, 48);
+    m.append(makeBox({6, -2, 0}, {9, 2, 12}));
+    m.append(makeCylinder({-8, 0, 0}, 1.5, 10, 40));
+    return m;
+}
+
+}  // namespace
+
+TEST_CASE("AABB: raycast and anyHit agree with testing every face", "[mesh]") {
+    const TriangleMesh m = rayTestMesh();
+    const AabbTree tree(m);
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<double> pos(-14, 14), dir(-1, 1), len(0.5, 30);
+    int hits = 0, misses = 0;
+    for (int i = 0; i < 3000; ++i) {
+        const Vec3 o{pos(rng), pos(rng) * 0.5, pos(rng) * 0.7 + 5};
+        Vec3 d{dir(rng), dir(rng), dir(rng)};
+        if (norm(d) < 0.1) continue;
+        d = d * (3.0 / norm(d));  // not a unit vector: both normalise it
+        const Vec3 u = d / norm(d);
+        const double t_max = i % 3 == 0 ? 1e9 : len(rng), t_min = i % 5 == 0 ? 0.5 : 1e-9;
+        int32_t face;
+        const double want = bruteRay(m, o, u, t_max, t_min, face);
+        const auto got = tree.raycast(o, d, t_max, t_min);
+        REQUIRE(got.has_value() == (face >= 0));
+        CHECK(tree.anyHit(o, d, t_max, t_min) == (face >= 0));
+        if (face >= 0) {
+            ++hits;
+            CHECK(got->t == Approx(want).epsilon(1e-9));
+            CHECK(got->face == face);
+            CHECK(got->point.x == Approx(o.x + u.x * want).margin(1e-8));
+        } else {
+            ++misses;
+        }
+    }
+    CHECK(hits > 500);
+    CHECK(misses > 500);
+}
+
+TEST_CASE("AABB: ray timing", "[.][perf]") {
+    TriangleMesh m = makeSphere({0, 0, 5}, 4, 200);
+    m.append(rayTestMesh());
+    const AabbTree tree(m);
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<double> pos(-10, 10), dir(-1, 1);
+    std::vector<std::pair<Vec3, Vec3>> rays;
+    for (int i = 0; i < 400000; ++i) {
+        Vec3 d{dir(rng), dir(rng), dir(rng)};
+        if (norm(d) < 0.1) { --i; continue; }
+        rays.push_back({{pos(rng), pos(rng), pos(rng) + 5}, d});
+    }
+    double best_r = 1e9, best_a = 1e9;
+    size_t sink = 0;
+    for (int rep = 0; rep < 3; ++rep) {
+        auto t0 = std::chrono::steady_clock::now();
+        for (const auto& [o, d] : rays) sink += tree.raycast(o, d, 100).has_value();
+        auto t1 = std::chrono::steady_clock::now();
+        for (const auto& [o, d] : rays) sink += tree.anyHit(o, d, 100);
+        auto t2 = std::chrono::steady_clock::now();
+        best_r = std::min(best_r, std::chrono::duration<double>(t1 - t0).count());
+        best_a = std::min(best_a, std::chrono::duration<double>(t2 - t1).count());
+    }
+    std::printf("400000 rays: raycast %.3f s, anyHit %.3f s (best of 3; hits %zu)\n", best_r, best_a, sink);
 }
 
 TEST_CASE("AABB: nearerThan and distanceBelow answer as closest() does", "[mesh]") {

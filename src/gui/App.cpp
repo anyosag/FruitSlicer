@@ -1230,8 +1230,8 @@ void App::generateSupports() {
     const std::vector<TipEdit> edits = doc_->supports.edits;  // hand edits stay: they apply again
     jobs_.start(
         kSupportsJob,
-        [snap, out, setup, edits](const fruit::JobControl& ctl) {
-            *out = generate(*snap, setup, snap->visibleInPrinter(), ctl, edits, true);
+        [snap, out, setup, edits, cache = plan_cache_](const fruit::JobControl& ctl) {
+            *out = generate(*snap, setup, snap->visibleInPrinter(), ctl, edits, true, cache.get());
         },
         done(out));
 }
@@ -1332,11 +1332,12 @@ void App::startSupportsAhead() {
     std::weak_ptr<Document> target = doc_;
     jobs_.startGivingWay(
         kAheadJob,
-        [snap, out, setup, edits, plans](const fruit::JobControl& ctl) {
+        [snap, out, setup, edits, plans, cache = plan_cache_](const fruit::JobControl& ctl) {
             const auto t0 = std::chrono::steady_clock::now();
             *out = finishWithEdits(
                 *snap, setup,
-                planJob(*snap, setup, snap->visibleInPrinter(), ctl.sub(0.0, kPlanShare, "plan"), edits, plans.get()),
+                planJob(*snap, setup, snap->visibleInPrinter(), ctl.sub(0.0, kPlanShare, "plan"), edits, plans.get(),
+                        cache.get()),
                 edits, ctl.sub(kPlanShare, 1.0, "make"));
             out->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         },
@@ -1597,9 +1598,9 @@ void App::startTipCounts() {
     // It gives way: making the supports, or anything else, doesn't wait for it.
     jobs_.startGivingWay(
         kTipCountJob,
-        [snap, out, plans, known, setup](const fruit::JobControl& ctl) {
+        [snap, out, plans, known, setup, cache = plan_cache_](const fruit::JobControl& ctl) {
             *out = partTipCounts(*snap, setup, snap->visibleInPrinter(), ctl, snap->supports.edits, known.get(),
-                                 plans.get());
+                                 plans.get(), cache.get());
         },
         [this, target, out, plans, inputs, key, generation](std::exception_ptr err) {
             if (!target.lock()) return;

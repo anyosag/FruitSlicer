@@ -722,25 +722,33 @@ RiskReport checkRisk(const Document& doc, const SupportResult& sup, const fruit:
     RiskReport r;
     // The model's layers as they print (hollowed or drilled, where the Hollow
     // tool changed them), and the supports' own.
+    const PrintGeometry* had = sup.geometry.get();  // layers cut with the supports (or null)
     std::shared_ptr<const fruit::LayerStack> model;
     if (sup.hollow && sup.hollow->layers && sup.hollow->layer_height == kLayerHeight) model = sup.hollow->layers;
+    else if (had && had->model && !sup.hollow) model = had->model;
     else if (kept && kept->layers) model = kept->layers;
     else {
         model = std::make_shared<const fruit::LayerStack>(
             fruit::sliceModel(doc.placed(), kLayerHeight, nullptr, 0, ctl.sub(0.0, 0.1)));
-        if (kept) kept->layers = model;
     }
+    if (kept) kept->layers = model;
     const bool with_supports = !sup.mesh.empty();
-    fruit::LayerStack supports;
-    if (with_supports) supports = fruit::sliceModel(sup.mesh, kLayerHeight, nullptr, 0, ctl.sub(0.1, 0.18));
+    std::shared_ptr<const fruit::LayerStack> supports, both;
+    if (with_supports) {
+        if (had && had->supports) supports = had->supports;
+        else supports = std::make_shared<const fruit::LayerStack>(
+                 fruit::sliceModel(sup.mesh, kLayerHeight, nullptr, 0, ctl.sub(0.1, 0.18)));
+        // The print as cut with the supports, when it is of this model.
+        if (had && had->print && had->model == model && had->supports == supports) both = had->print;
+        else both = std::make_shared<const fruit::LayerStack>(fruit::unionLayers(*model, *supports));
+    }
     ctl.step("slice", 0.18);
-    fruit::LayerStack both;
-    if (with_supports) both = fruit::unionLayers(*model, supports);
 
+    const std::shared_ptr<const fruit::LayerStack>& printed = with_supports ? both : model;
     fruit::StabilityInput in;
-    in.print = with_supports ? &both : model.get();
+    in.print = printed.get();
     in.model = model.get();
-    if (with_supports) in.supports = &supports;
+    if (with_supports) in.supports = supports.get();
     for (const fruit::Head& hd : sup.tree.heads) in.tips.push_back({hd.contact, hd.spec.tip_diameter});
     // A support that stands on the model does so on a tip turned upside down;
     // a stub (where no head fits) is as wide as its tip at both ends.
@@ -766,27 +774,57 @@ RiskReport checkRisk(const Document& doc, const SupportResult& sup, const fruit:
     // The model's parts, as the last check of this job found them in the same layers.
     if (kept && kept->parts && kept->parts_of == model && kept->link_grow == cfg.link_grow)
         in.model_graph = kept->parts;
+    else if (had && had->parts && had->model == model && had->link_grow == cfg.link_grow)
+        in.model_graph = had->parts;
+    // The print's cups: where they are depends on the print's layers alone.
+    std::shared_ptr<const fruit::HollowReport> cups;
+    double analysis_from = 0.2;
+    if (cfg.cup_pull > 0) {
+        if (had && had->cups && had->print == printed) cups = had->cups;
+        else {
+            // As the replay works them out (the defaults' sizes), over the first of its stretch of the bar.
+            cups = std::make_shared<const fruit::HollowReport>(
+                fruit::hollowRegions(*in.print, 0.5, 1.0, 0, ctl.sub(0.2, 0.3)));
+            analysis_from = 0.3;
+        }
+        in.hollows = cups.get();
+    }
     r.borrowed = cfg.capacity.table.empty();
-    ctl.step("stress", 0.2);
-    auto res = std::make_shared<fruit::StabilityResult>(fruit::analyzeStability(in, cfg, ctl.sub(0.2, 0.9)));
+    ctl.step("stress", analysis_from);
+    auto res = std::make_shared<fruit::StabilityResult>(fruit::analyzeStability(in, cfg, ctl.sub(analysis_from, 0.9)));
     if (kept && res->model_graph) {
         kept->parts = res->model_graph;
         kept->parts_of = model;
         kept->link_grow = cfg.link_grow;
     }
+    {
+        auto geo = std::make_shared<PrintGeometry>();
+        geo->model = model;
+        geo->supports = supports;
+        geo->print = printed;
+        geo->parts = res->model_graph;
+        geo->link_grow = cfg.link_grow;
+        geo->cups = cups;
+        r.geometry = std::move(geo);
+    }
     findRiskPlaces(*res, cfg.usable_fraction, r);
     r.cups = res->stats.cup_layers > 0;
-    if (paint) {
-        ctl.step("paint", 0.9);
-        paintHeat(doc.placed(), *res, HeatOf::Lost, r.heat[0], ctl);
-        paintHeat(doc.placed(), *res, HeatOf::Breaks, r.heat[1], ctl);
-    }
     r.layer_heat[0] = heatByLayer(*res, HeatOf::Lost);
     r.layer_heat[1] = heatByLayer(*res, HeatOf::Breaks);
     r.result = std::move(res);
     r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    ctl.report("paint", 1.0);
+    if (paint) paintRisk(doc, r, ctl);
+    else ctl.report("paint", 1.0);
     return r;
+}
+
+void paintRisk(const Document& doc, RiskReport& r, const fruit::JobControl& ctl) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ctl.step("paint", 0.9);
+    paintHeat(doc.placed(), *r.result, HeatOf::Lost, r.heat[0], ctl);
+    paintHeat(doc.placed(), *r.result, HeatOf::Breaks, r.heat[1], ctl);
+    r.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    ctl.report("paint", 1.0);
 }
 
 // ---------------------------------------------------------------- the loop
@@ -821,7 +859,7 @@ double peakWeaker(const fruit::SupportConfig& planner) {
 }
 
 SupportResult lowerPeak(const Document& doc, const SupportSetup& s, JobPlan plans, const std::vector<TipEdit>& edits,
-                        SupportResult r, const fruit::JobControl& ctl) {
+                        SupportResult r, const fruit::JobControl& ctl, RebuildCache* given) {
     const auto t0 = std::chrono::steady_clock::now();
     PeakFix fix;
     fix.ran = true;
@@ -835,7 +873,16 @@ SupportResult lowerPeak(const Document& doc, const SupportSetup& s, JobPlan plan
     // Kept from round to round: the model's layers and parts, the job's slots, and the trees of parts whose tips
     // didn't change.
     ModelKept kept;
-    RebuildCache cache;
+    RebuildCache own_cache;
+    RebuildCache& cache = given ? *given : own_cache;
+    // The job's model, indexed once, for this and for the trees and the checks (finishWithEdits).
+    if (!cache.model || !cache.model_index) {
+        cache.model = std::make_shared<const fruit::TriangleMesh>(doc.placed());
+        cache.model_index = std::make_shared<const fruit::AabbTree>(*cache.model);
+        cache.model_edges = nullptr;  // (of the other copy)
+    }
+    const std::shared_ptr<const fruit::TriangleMesh> mesh_kept = cache.model;
+    const std::shared_ptr<const fruit::AabbTree> tree_kept = cache.model_index;
     // The bar: the first replay a fifth of it, then each round as much of the rest as the most rounds share it.
     const auto roundAt = [](int round, double f) { return 0.2 + 0.8 * (round + f) / kPeakRounds; };
     RiskReport risk = checkRisk(doc, r, ctl.sub(0.0, 0.2, "replay"), false, weaker, &kept);
@@ -846,8 +893,8 @@ SupportResult lowerPeak(const Document& doc, const SupportSetup& s, JobPlan plan
     fix.mm3_before = fix.mm3_after = risk.result->stats.expected_loss;
     double best = fix.lost_before, best_mm3 = fix.mm3_before;
 
-    const fruit::TriangleMesh& mesh = doc.placed();
-    const fruit::AabbTree tree(mesh);
+    const fruit::TriangleMesh& mesh = *mesh_kept;
+    const fruit::AabbTree& tree = *tree_kept;
     const double share_reach = fruit::stabilityConfig(planner).share_reach;
     std::vector<double> classes;
     for (const fruit::TipClass& c : r.cfg.tip_classes) classes.push_back(c.diameter);
@@ -1129,6 +1176,10 @@ SupportResult lowerPeak(const Document& doc, const SupportSetup& s, JobPlan plan
         fix.added += added;
     }
     fix.left = leftOver(*risk.result);
+    // What the last replay worked on is for the supports it replayed: kept with them; and with the resin as it is,
+    // the replay too (it is the check the app makes of them, apart from the paint).
+    r.geometry = risk.geometry;
+    if (weaker == 1.0) r.replay = std::make_shared<const RiskReport>(std::move(risk));
     fix.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     r.peak = fix;
     ctl.report("strengthen", 1.0);

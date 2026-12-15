@@ -1596,6 +1596,41 @@ SupportPlan planTipsAt(const Document& doc, const PlanOn& on, const SupportChoic
                        pg.held_layers_max};
 }
 
+PlanCache::Key planKey(const Document& doc, const PlanOn& on, const SupportChoices& c,
+                       const std::vector<fruit::Vec3>& visible, const std::vector<TipEdit>& edits,
+                       const std::shared_ptr<const HollowPlan>& hollow) {
+    PlanCache::Key k;
+    k.part = on.part;
+    k.choices = c;
+    k.choices.how_many = clampStop(c.how_many);
+    k.on_plate = on.on_plate;
+    k.revision = doc.revision();
+    k.settings = doc.supportSettings();
+    k.hollow = hollow;
+    k.visible = visible;
+    k.edits = edits;
+    k.bottom_layers = doc.printer.bottom_layers;
+    k.transition_layers = doc.printer.transition_layers;
+    k.plate_hold = modelInBottomLayers(doc);
+    return k;
+}
+
+// planTipsAt, or the plan kept in `cache` that was made from the same.
+SupportPlan planStop(const Document& doc, const PlanOn& on, const SupportChoices& c,
+                     const std::vector<fruit::Vec3>& visible, const fruit::JobControl& rest,
+                     const std::vector<TipEdit>& all_edits, const std::shared_ptr<const HollowPlan>& hollow,
+                     PlanCache* cache) {
+    if (!cache) return planTipsAt(doc, on, c, visible, rest, all_edits, hollow);
+    PlanCache::Key key = planKey(doc, on, c, visible, all_edits, hollow);
+    if (auto kept = cache->find(key)) {
+        rest.report("points", 1);  // nothing left to do for it
+        return std::move(*kept);
+    }
+    SupportPlan plan = planTipsAt(doc, on, c, visible, rest, all_edits, hollow);
+    cache->put(std::move(key), plan);
+    return plan;
+}
+
 // The plan to keep for a stop of How many below the centre, given the one
 // kept for the stop above. That stop asks for more, so its plan is right for
 // this one too; and the planner, placing tips one at a time, now and then
@@ -1605,9 +1640,10 @@ bool keepsOwn(const SupportPlan& own, const SupportPlan& above) { return own.poi
 // The tips for `c`'s stop of How many.
 SupportPlan planStops(const Document& doc, const PlanOn& on, const SupportChoices& c,
                       const std::vector<fruit::Vec3>& visible, const fruit::JobControl& ctl,
-                      const std::vector<TipEdit>& edits, const std::shared_ptr<const HollowPlan>& hollow) {
+                      const std::vector<TipEdit>& edits, const std::shared_ptr<const HollowPlan>& hollow,
+                      PlanCache* cache = nullptr) {
     const int stop = clampStop(c.how_many);
-    if (stop >= kHowManyCentre) return planTipsAt(doc, on, c, visible, ctl, edits, hollow);
+    if (stop >= kHowManyCentre) return planStop(doc, on, c, visible, ctl, edits, hollow, cache);
     // This stop's plan and each one above it up to the centre: none depends on
     // another, so they are made side by side. (The placed models are made
     // already: a Document copy makes them.)
@@ -1618,7 +1654,7 @@ SupportPlan planStops(const Document& doc, const PlanOn& on, const SupportChoice
     fruit::parallelFor(plans.size(), static_cast<unsigned>(n), [&](std::size_t i) {
         SupportChoices one = c;
         one.how_many = stop + static_cast<int>(i);
-        plans[i] = planTipsAt(doc, on, one, visible, each[i], edits, hollow);
+        plans[i] = planStop(doc, on, one, visible, each[i], edits, hollow, cache);
     });
     // From the centre down, each stop keeps its own plan or the one kept for the stop above.
     for (int i = n - 2; i >= 0; --i) {
@@ -1629,6 +1665,47 @@ SupportPlan planStops(const Document& doc, const PlanOn& on, const SupportChoice
 }
 
 }  // namespace
+
+bool PlanCache::Key::operator==(const Key& o) const {
+    if (visible.size() != o.visible.size()) return false;
+    for (std::size_t i = 0; i < visible.size(); ++i)
+        if (visible[i].x != o.visible[i].x || visible[i].y != o.visible[i].y || visible[i].z != o.visible[i].z)
+            return false;
+    return part == o.part && choices == o.choices && on_plate == o.on_plate && revision == o.revision &&
+           settings == o.settings && hollow == o.hollow && edits == o.edits && bottom_layers == o.bottom_layers &&
+           transition_layers == o.transition_layers && plate_hold == o.plate_hold;
+}
+
+std::optional<SupportPlan> PlanCache::find(const Key& k) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& [key, plan] : kept_)
+        if (key == k) {
+            ++hits_;
+            return plan;
+        }
+    return std::nullopt;
+}
+
+void PlanCache::put(Key k, SupportPlan plan) {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::erase_if(kept_, [&](const auto& e) { return e.first.part == k.part && e.first.choices.how_many == k.choices.how_many; });
+    kept_.emplace_back(std::move(k), std::move(plan));
+}
+
+std::size_t PlanCache::size() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return kept_.size();
+}
+
+std::size_t PlanCache::hits() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return hits_;
+}
+
+void PlanCache::clear() {
+    std::lock_guard<std::mutex> lock(mu_);
+    kept_.clear();
+}
 
 SupportPlan planTips(const Document& doc, const SupportChoices& c, const std::vector<fruit::Vec3>& visible,
                      const fruit::JobControl& ctl, const std::vector<TipEdit>& edits) {
@@ -1642,7 +1719,8 @@ SupportPlan planTips(const Document& doc, const SupportChoices& c, const std::ve
 }
 
 JobPlan planJob(const Document& doc, const SupportSetup& s, const std::vector<fruit::Vec3>& visible,
-                const fruit::JobControl& ctl, const std::vector<TipEdit>& edits, const JobPlan* known) {
+                const fruit::JobControl& ctl, const std::vector<TipEdit>& edits, const JobPlan* known,
+                PlanCache* cache) {
     JobPlan out;
     fruit::JobControl rest = ctl;
     const auto hollow = jobHollow(doc, ctl, rest);
@@ -1654,24 +1732,29 @@ JobPlan planJob(const Document& doc, const SupportSetup& s, const std::vector<fr
     if (known)
         for (std::size_t i = 0; i < n; ++i)
             if (known->count(doc.parts()[i].id())) work[i] = 0;
-    const std::vector<fruit::JobControl> by_part = rest.steps(work);
-    for (std::size_t i = 0; i < n; ++i) {
+    // The parts are planned side by side: none depends on another.
+    const std::vector<fruit::JobControl> by_part = rest.shares(work);
+    std::vector<SupportPlan> plans(n);
+    fruit::parallelFor(n, static_cast<unsigned>(std::min<std::size_t>(n, fruit::resolveThreads(0))), [&](std::size_t i) {
         const int id = doc.parts()[i].id();
         if (known)
             if (const auto it = known->find(id); it != known->end()) {
-                out[id] = it->second;
-                continue;
+                plans[i] = it->second;
+                by_part[i].report("points", 1);  // nothing left to do for it
+                return;
             }
-        out[id] = planStops(doc, planOn(doc, i, hollow), choicesOn(s, rafts, id), visible,
-                            by_part[i].sub(0, 1, n > 1 ? strf("part %zu/%zu", i + 1, n) : std::string()), edits, hollow);
-    }
+        plans[i] = planStops(doc, planOn(doc, i, hollow), choicesOn(s, rafts, id), visible,
+                             by_part[i].sub(0, 1, n > 1 ? strf("part %zu/%zu", i + 1, n) : std::string()), edits, hollow,
+                             cache);
+    });
+    for (std::size_t i = 0; i < n; ++i) out[doc.parts()[i].id()] = std::move(plans[i]);
     return out;
 }
 
 std::map<int, TipCounts> partTipCounts(const Document& doc, const SupportSetup& s,
                                        const std::vector<fruit::Vec3>& visible, const fruit::JobControl& ctl,
                                        const std::vector<TipEdit>& edits, const JobPlan* known,
-                                       std::map<int, std::array<SupportPlan, kQuickStops>>* plans) {
+                                       std::map<int, std::array<SupportPlan, kQuickStops>>* plans, PlanCache* cache) {
     std::map<int, TipCounts> out;
     fruit::JobControl rest = ctl;
     const auto hollow = jobHollow(doc, ctl, rest);
@@ -1681,9 +1764,12 @@ std::map<int, TipCounts> partTipCounts(const Document& doc, const SupportSetup& 
     const int order[kQuickStops] = {kHowManyCentre, 2, 1, 4, 5};
     doc.placed();
     const std::size_t n = doc.partCount();
-    // Each part's stretch of the bar by the planning it asks for, and in it the stops together.
-    const std::vector<fruit::JobControl> by_part = rest.steps(planningWork(doc, hollow));
-    for (std::size_t i = 0; i < n; ++i) {
+    // Each part's stretch of the bar by the planning it asks for, and in it the stops together. The parts go side by
+    // side too.
+    const std::vector<fruit::JobControl> by_part = rest.shares(planningWork(doc, hollow));
+    std::vector<TipCounts> counts(n);
+    std::vector<std::array<SupportPlan, kQuickStops>> all(n);
+    fruit::parallelFor(n, static_cast<unsigned>(std::min<std::size_t>(n, fruit::resolveThreads(0))), [&](std::size_t i) {
         const int id = doc.parts()[i].id();
         const PlanOn on = planOn(doc, i, hollow);
         const SupportChoices c = choicesOn(s, rafts, id);
@@ -1692,7 +1778,7 @@ std::map<int, TipCounts> partTipCounts(const Document& doc, const SupportSetup& 
         const SupportPlan* made = nullptr;
         if (known)
             if (const auto it = known->find(id); it != known->end()) made = &it->second;
-        std::array<SupportPlan, kQuickStops> kept;
+        std::array<SupportPlan, kQuickStops>& kept = all[i];
         fruit::parallelFor(kQuickStops, kQuickStops, [&](std::size_t j) {
             const int stop = order[j];
             // (One made already is planJob's for the part's stop: it is what the
@@ -1705,10 +1791,11 @@ std::map<int, TipCounts> partTipCounts(const Document& doc, const SupportSetup& 
             }
             SupportChoices one = c;
             one.how_many = stop;
-            kept[static_cast<std::size_t>(stop - 1)] = planTipsAt(doc, on, one, visible, each[j], edits, hollow);
+            kept[static_cast<std::size_t>(stop - 1)] = planStop(doc, on, one, visible, each[j], edits, hollow, cache);
         });
         // ...then the centre first, then down from it, so each lighter stop has the one above to compare with.
-        TipCounts tips{};
+        TipCounts& tips = counts[i];
+        tips = TipCounts{};
         const std::vector<TipEdit> mine = editsOn(edits, on.part);
         for (int j = 0; j < kQuickStops; ++j) {
             const int stop = order[j];
@@ -1716,8 +1803,11 @@ std::map<int, TipCounts> partTipCounts(const Document& doc, const SupportSetup& 
             if (stop < kHowManyCentre && !keepsOwn(kept[at], kept[at + 1])) kept[at] = kept[at + 1];
             tips[at] = applyEdits(kept[at].points, mine, frames).size();
         }
-        out[id] = tips;
-        if (plans) (*plans)[id] = std::move(kept);
+    });
+    for (std::size_t i = 0; i < n; ++i) {
+        const int id = doc.parts()[i].id();
+        out[id] = counts[i];
+        if (plans) (*plans)[id] = std::move(all[i]);
     }
     return out;
 }
@@ -1769,12 +1859,15 @@ JobPlan splitPlan(const Document& doc, SupportPlan plan) {
 }
 
 SupportResult generate(const Document& doc, const SupportSetup& s, const std::vector<fruit::Vec3>& visible,
-                       const fruit::JobControl& ctl, const std::vector<TipEdit>& edits, bool lower_peak) {
+                       const fruit::JobControl& ctl, const std::vector<TipEdit>& edits, bool lower_peak,
+                       PlanCache* cache) {
     const auto t0 = std::chrono::steady_clock::now();
     const double made = lower_peak ? kMadeShare : 1.0;
-    JobPlan plans = planJob(doc, s, visible, ctl.sub(0.0, kPlanShare * made, "plan"), edits);
-    SupportResult r = finishWithEdits(doc, s, plans, edits, ctl.sub(kPlanShare * made, made, "make"));
-    if (lower_peak) r = lowerPeak(doc, s, std::move(plans), edits, std::move(r), ctl.sub(made, 1.0, "strengthen"));
+    JobPlan plans = planJob(doc, s, visible, ctl.sub(0.0, kPlanShare * made, "plan"), edits, nullptr, cache);
+    RebuildCache kept;  // the making and the strengthening after it share what stays the same
+    SupportResult r = finishWithEdits(doc, s, plans, edits, ctl.sub(kPlanShare * made, made, "make"), &kept);
+    if (lower_peak)
+        r = lowerPeak(doc, s, std::move(plans), edits, std::move(r), ctl.sub(made, 1.0, "strengthen"), &kept);
     r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return r;
 }
@@ -2229,6 +2322,18 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
     };
     for (Making& m : made) tipsOf(m);
 
+    // The job's model, indexed once (the index points into this copy): the trees and the check after making read
+    // it, and so does lowerPeak. And its sharp edges.
+    std::shared_ptr<const fruit::TriangleMesh> model = cache ? cache->model : nullptr;
+    std::shared_ptr<const fruit::AabbTree> at = cache ? cache->model_index : nullptr;
+    std::shared_ptr<const fruit::SharpEdgeIndex> edges = cache ? cache->model_edges : nullptr;
+    if (n > 0 && (!model || !at || !edges)) {
+        if (!model) model = std::make_shared<const fruit::TriangleMesh>(doc.placed()), at = nullptr, edges = nullptr;
+        if (!at) at = std::make_shared<const fruit::AabbTree>(*model);
+        if (!edges) edges = std::make_shared<const fruit::SharpEdgeIndex>(*model, made[0].cfg.sharp_edge_angle_deg);
+        if (cache) cache->model = model, cache->model_index = at, cache->model_edges = edges;
+    }
+
     // The trees (their stretch of the bar: kDetailsAt to kTreesAt).
     const double min_raft =
         fruit::minRaftThickness(doc.printer.bottom_layers, doc.printer.transition_layers, kLayerHeight);
@@ -2245,7 +2350,7 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
         // Nothing kept is this tree's (if making it stops part way, nothing is used again).
         if (keep) *keep = RebuildCache::Tree{};
         const std::vector<fruit::SupportPoint> from = m.points;
-        m.tree = fruit::buildSupportTree(doc.placed(), m.points, m.tc, min_raft, c);
+        m.tree = fruit::buildSupportTree(*model, *at, m.points, m.tc, min_raft, c);
         // Tips the tree built smaller, or a little way off, so that they got a way down at all: as built.
         for (const fruit::Head& h : m.tree.heads)
             if (h.point >= 0 && h.point < static_cast<int>(m.points.size()) && (h.smaller || h.moved > 0)) {
@@ -2266,16 +2371,22 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
     };
     // The slots and holes no support goes into, in the whole job (one between two parts counts too).
     double model_mm3 = 0;
-    if (n > 0 && cache && cache->details && cache->model_mm3) r.details = cache->details, model_mm3 = *cache->model_mm3;
+    std::shared_ptr<const fruit::LayerStack> model_layers;  // the model's own layers, at kLayerHeight
+    if (n > 0 && cache && cache->details && cache->model_mm3 && cache->model_layers)
+        r.details = cache->details, model_mm3 = *cache->model_mm3, model_layers = cache->model_layers;
     else if (n > 0) {
         const fruit::SupportConfig& c0 = made[0].cfg;
         const fruit::TreeConfig& t0 = made[0].tc;
-        const fruit::LayerStack ls = fruit::sliceModel(doc.placed(), c0.layer_height, nullptr, 0, ctl.sub(0, kModelSlicedAt));
+        auto cut = std::make_shared<const fruit::LayerStack>(
+            fruit::sliceModel(doc.placed(), c0.layer_height, nullptr, 0, ctl.sub(0, kModelSlicedAt)));
+        const fruit::LayerStack& ls = *cut;
         // What the model's own layers hold, for the supports' resin (the print's layers less these): cut as
-        // the check after making cuts them.
-        model_mm3 = c0.layer_height == kLayerHeight
-                        ? fruit::layersVolume(ls)
-                        : fruit::layersVolume(fruit::sliceModel(doc.placed(), kLayerHeight, nullptr, 0, ctl.silent()));
+        // the check after making cuts them, and kept for it (the supports are cut alone and put with these).
+        model_layers = c0.layer_height == kLayerHeight
+                           ? cut
+                           : std::make_shared<const fruit::LayerStack>(
+                                 fruit::sliceModel(doc.placed(), kLayerHeight, nullptr, 0, ctl.silent()));
+        model_mm3 = fruit::layersVolume(*model_layers);
         fruit::DetailMap map = fruit::DetailMap::build(ls, c0.detail_width, c0.detail_mouth_depth, ctl.sub(kModelSlicedAt, kDetailsAt));
         // Holes in parts that stand on the plate, through the bottom layers, where a foot standing in one would
         // fill more than half of it: one foot at its full width with the bottom layers' gap on each side, twice.
@@ -2283,7 +2394,7 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
         if (doc.anyOnPlate() && ls.size() > 0)
             map.addPlateHoles(ls.slices[0], std::max(min_raft, 0.5), 2 * (t0.base_diameter + 2 * t0.foot_clearance));
         r.details = std::make_shared<const fruit::DetailMap>(std::move(map));
-        if (cache) cache->details = r.details, cache->model_mm3 = model_mm3;
+        if (cache) cache->details = r.details, cache->model_mm3 = model_mm3, cache->model_layers = model_layers;
     }
     for (Making& m : made) m.tc.details = r.details;
     // Each part's tree is its own (the job's model and its slots are only read): side by side.
@@ -2417,15 +2528,6 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
     std::size_t near_model = 0, over_edge = 0, in_slot = 0;
     double nearest = 1e9;
     if (n > 0) {
-        std::shared_ptr<const fruit::TriangleMesh> model = cache ? cache->model : nullptr;
-        std::shared_ptr<const fruit::AabbTree> at = cache ? cache->model_index : nullptr;
-        std::shared_ptr<const fruit::SharpEdgeIndex> edges = cache ? cache->model_edges : nullptr;
-        if (!model || !at || !edges) {
-            model = std::make_shared<const fruit::TriangleMesh>(doc.placed());
-            at = std::make_shared<const fruit::AabbTree>(*model);
-            edges = std::make_shared<const fruit::SharpEdgeIndex>(*model, made[0].cfg.sharp_edge_angle_deg);
-            if (cache) cache->model = model, cache->model_index = at, cache->model_edges = edges;
-        }
         // Each part's on its own (the model, its index and its edges are only read): side by side, then in order.
         std::vector<fruit::GapCheck> gaps(n);
         fruit::parallelFor(n, static_cast<unsigned>(n), [&](std::size_t i) {
@@ -2654,12 +2756,22 @@ SupportResult finishWithEdits(const Document& doc, const SupportSetup& s, JobPla
             if (kept(which - 2 * n)) pc.zone_drops = keep[which - 2 * n]->zone_drops;
             else if (!pc.zone_dropped.empty())
                 pc.zone_drops = fruit::checkDroppedTips(*m.on.mesh, m.cfg, pc.zone_built, pc.zone_dropped, pc.po, each[which]);
-        } else if (r.hollow) {
-            // The hollowed model's own layers with the supports': nothing floats.
-            const fruit::LayerStack print = fruit::unionLayers(
-                *r.hollow->layers, fruit::sliceModel(r.mesh, kLayerHeight, nullptr, 0, each[which].sub(0, 0.7)));
-            r.validation = fruit::validateLayers(print, r.cfg.link_grow, r.cfg.absorb_island_area, pixel,
+        } else if (r.hollow || model_layers) {
+            // The model's own layers (hollowed or drilled, where it was) with the supports' cut alone: nothing
+            // floats. Kept for the replays.
+            auto own = r.hollow ? r.hollow->layers : model_layers;
+            auto sup = std::make_shared<fruit::LayerStack>();
+            sup->layer_height = kLayerHeight;
+            if (!r.mesh.empty())
+                *sup = fruit::sliceModel(r.mesh, kLayerHeight, nullptr, 0, each[which].sub(0, 0.7));
+            auto print = r.mesh.empty() ? own : std::make_shared<const fruit::LayerStack>(fruit::unionLayers(*own, *sup));
+            r.validation = fruit::validateLayers(*print, r.cfg.link_grow, r.cfg.absorb_island_area, pixel,
                                                  each[which].sub(0.7, 1.0), plate_holds);
+            auto geo = std::make_shared<PrintGeometry>();
+            geo->model = own;
+            geo->supports = std::move(sup);
+            geo->print = std::move(print);
+            r.geometry = std::move(geo);
         } else {
             r.validation = fruit::validateSupported(doc.placed(), r.mesh, kLayerHeight, r.cfg.link_grow,
                                                     r.cfg.absorb_island_area, pixel, each[which], plate_holds);

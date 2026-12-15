@@ -816,3 +816,54 @@ TEST_CASE("Quick support: supports made ahead from the tip counts' plans are the
         CHECK(partTipCounts(*doc, oneRaft(*doc, at(stop)), visible, fruit::JobControl::none(), {}, &known) == counts);
     }
 }
+
+TEST_CASE("Quick support: tip counts from the plans a generation kept are the counts made afresh",
+          "[gui][supports][quick][slow]") {
+    const auto doc = bracket("kept_plans.stl");
+    const SupportChoices c = at(kHowManyCentre);
+    const SupportSetup setup = oneRaft(*doc, c);
+    const auto visible = doc->visibleInPrinter();
+    const auto fresh = partTipCounts(*doc, setup, visible, fruit::JobControl::none());
+    // Generating keeps the plan at its stop; the counts plan the other four.
+    PlanCache cache;
+    generate(*doc, setup, visible, fruit::JobControl::none(), {}, true, &cache);
+    REQUIRE(cache.size() == 1);
+    const auto counts = partTipCounts(*doc, setup, visible, fruit::JobControl::none(), {}, nullptr, nullptr, &cache);
+    CHECK(cache.hits() == 1);  // the generation's own stop
+    CHECK(cache.size() == kQuickStops);
+    CHECK(counts == fresh);
+    // Counted again: every stop from the cache, the same counts.
+    CHECK(partTipCounts(*doc, setup, visible, fruit::JobControl::none(), {}, nullptr, nullptr, &cache) == fresh);
+    CHECK(cache.hits() == 1 + kQuickStops);
+    // Changed so that the plans are not the same ones: counted afresh.
+    SupportChoices other = c;
+    other.usual_tip = 3;
+    const std::size_t hits = cache.hits();
+    CHECK(partTipCounts(*doc, oneRaft(*doc, other), visible, fruit::JobControl::none(), {}, nullptr, nullptr, &cache) ==
+          partTipCounts(*doc, oneRaft(*doc, other), visible, fruit::JobControl::none()));
+    CHECK(cache.hits() == hits);
+}
+
+TEST_CASE("Quick support: counting stopped part way keeps the stops it finished", "[gui][supports][quick][slow]") {
+    const auto doc = bracket("kept_stops.stl");
+    const SupportSetup setup = oneRaft(*doc, at(2));
+    const auto visible = doc->visibleInPrinter();
+    const auto fresh = partTipCounts(*doc, setup, visible, fruit::JobControl::none());
+    PlanCache cache;
+    // Cancelled once a stop is kept (the others may be done or not by then).
+    fruit::JobControl* self = nullptr;
+    fruit::JobControl ctl([&](std::string_view, double) {
+        if (self && cache.size() >= 1) self->cancel();
+    });
+    self = &ctl;
+    try {
+        partTipCounts(*doc, setup, visible, ctl, {}, nullptr, nullptr, &cache);
+    } catch (const fruit::Cancelled&) {
+    }
+    const std::size_t kept = cache.size();
+    CHECK(kept >= 1);
+    // Counting again, with the same inputs, goes on from there.
+    const std::size_t hits = cache.hits();
+    CHECK(partTipCounts(*doc, setup, visible, fruit::JobControl::none(), {}, nullptr, nullptr, &cache) == fresh);
+    CHECK(cache.hits() - hits == kept);
+}

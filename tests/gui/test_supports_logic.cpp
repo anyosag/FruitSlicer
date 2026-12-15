@@ -49,6 +49,16 @@ std::shared_ptr<Document> sidewaysCap() {
     return doc;
 }
 
+// Whether two results are the same supports, tip by tip.
+bool sameSupports(const SupportResult& a, const SupportResult& b) {
+    if (a.tips != b.tips || a.points.size() != b.points.size() || a.mesh.faces.size() != b.mesh.faces.size()) return false;
+    for (std::size_t i = 0; i < a.points.size(); ++i)
+        if (a.points[i].pos.x != b.points[i].pos.x || a.points[i].pos.y != b.points[i].pos.y ||
+            a.points[i].pos.z != b.points[i].pos.z || a.points[i].tip_diameter != b.points[i].tip_diameter)
+            return false;
+    return true;
+}
+
 }  // namespace
 
 TEST_CASE("Supports: a ceiling out of the raft's reach is held from the model, and says so",
@@ -1036,4 +1046,112 @@ TEST_CASE("Tip edits: whether supports stay out of a zone does not plan the tips
     other = z;
     other.through = true;
     CHECK_FALSE(planStillFits({z}, {other}));
+}
+
+TEST_CASE("Supports: one cache and one model index serve a whole making, and no result changes",
+          "[gui][supports][slow]") {
+    const auto doc = bracket();
+    const auto none = fruit::JobControl::none();
+    const SupportResult first = generate(*doc, SupportChoices{}, {}, none);
+    RebuildCache cache;
+    const SupportResult a = finishWithEdits(*doc, first.setup, first.plans, {}, none, &cache);
+    const SupportResult b = finishWithEdits(*doc, first.setup, first.plans, {}, none);
+    // The same supports with the kept pieces and without.
+    REQUIRE(a.points.size() == b.points.size());
+    for (std::size_t i = 0; i < a.points.size(); ++i) {
+        CHECK(a.points[i].id == b.points[i].id);
+        CHECK(a.points[i].tip_diameter == b.points[i].tip_diameter);
+    }
+    CHECK(a.mesh.vertices.size() == b.mesh.vertices.size());
+    CHECK(a.tree.pillars.size() == b.tree.pillars.size());
+    CHECK(a.tree.heads.size() == b.tree.heads.size());
+    CHECK(a.validation.volume == b.validation.volume);
+    CHECK(a.validation.floating.size() == b.validation.floating.size());
+    CHECK(a.support_ml == b.support_ml);
+    // One index of one copy of the model, and the model's layers cut once.
+    REQUIRE(cache.model);
+    REQUIRE(cache.model_index);
+    CHECK(cache.model_index->mesh() == cache.model.get());
+    REQUIRE(cache.model_layers);
+    CHECK(cache.model_layers->layer_height == kLayerHeight);
+    REQUIRE(a.geometry);
+    CHECK(a.geometry->model == cache.model_layers);  // (the job is not hollowed)
+    REQUIRE(a.geometry->supports);
+    REQUIRE(a.geometry->print);
+    CHECK(fruit::layersVolume(*a.geometry->print) == a.validation.volume);
+    // The supports cut alone and put with the model's layers are the print the old way cut.
+    const double pixel = doc->printer.pixelX() * doc->printer.pixelY();
+    const fruit::ValidationReport old = fruit::validateSupported(
+        doc->placed(), a.mesh, kLayerHeight, a.cfg.link_grow, a.cfg.absorb_island_area, pixel, none, a.cfg.plate_hold_height);
+    CAPTURE(old.volume, a.validation.volume, old.floating.size(), a.validation.floating.size());
+    CHECK(old.layers == a.validation.layers);
+    CHECK(a.validation.volume == Approx(old.volume).epsilon(1e-6));
+    CHECK(a.validation.floating.size() == old.floating.size());
+    // A tree built on an index made already is the tree built with its own.
+    const double min_raft = fruit::minRaftThickness(doc->printer.bottom_layers, doc->printer.transition_layers, kLayerHeight);
+    const fruit::SupportTree own = fruit::buildSupportTree(doc->placed(), a.points, a.tree_cfg, min_raft);
+    const fruit::SupportTree shared = fruit::buildSupportTree(*cache.model, *cache.model_index, a.points, a.tree_cfg, min_raft);
+    CHECK(shared.heads.size() == own.heads.size());
+    CHECK(shared.pillars.size() == own.pillars.size());
+    CHECK(shared.braces.size() == own.braces.size());
+    CHECK(shared.mesh(a.tree_cfg).vertices.size() == own.mesh(a.tree_cfg).vertices.size());
+}
+
+TEST_CASE("Supports: generating again plans only what its plan was not made from", "[gui][supports][slow]") {
+    const auto doc = bracket();
+    const SupportSetup setup = doc->supports.setup();
+    const auto visible = doc->visibleInPrinter();
+    const auto make = [&](const SupportSetup& s, const std::vector<TipEdit>& edits, PlanCache* cache) {
+        return generate(*doc, s, visible, fruit::JobControl::none(), edits, true, cache);
+    };
+    PlanCache cache;
+    const SupportResult first = make(setup, {}, &cache);
+    CHECK(cache.size() == 1);
+    CHECK(cache.hits() == 0);
+    // The same job again: the kept plan is the planner's own, not the strengthened one lowerPeak made of it, so
+    // the supports are what a fresh plan gives.
+    const SupportResult again = make(setup, {}, &cache);
+    CHECK(cache.hits() == 1);
+    CHECK(sameSupports(again, first));
+    CHECK(sameSupports(again, make(setup, {}, nullptr)));
+    // A label that changes nothing (a preset's name): nothing is planned again.
+    SupportSetup renamed = setup;
+    renamed.choices.raft_preset.name = "another name";
+    CHECK(sameSupports(make(renamed, {}, &cache), first));
+    CHECK(cache.hits() == 2);
+
+    // What the plan is made from, each changed alone: the plan is made again, and is what a fresh one is.
+    const auto replans = [&](const char* what, const SupportSetup& s, const std::vector<TipEdit>& edits) {
+        INFO(what);
+        const std::size_t hits = cache.hits();
+        const SupportResult r = make(s, edits, &cache);
+        CHECK(cache.hits() == hits);
+        CHECK(sameSupports(r, make(s, edits, nullptr)));
+    };
+    SupportSetup tip = setup;
+    tip.choices.usual_tip = 3;  // a planner setting
+    replans("tip size", tip, {});
+    SupportSetup how = setup;
+    how.choices.how_many = 4;
+    replans("how many", how, {});
+    SupportSetup route = setup;
+    route.choices.advanced["route"] = 20;  // a tree setting: supportLengthsOnModel builds the tree with it
+    replans("route", route, {});
+    SupportSetup merge = setup;
+    merge.choices.merge = false;
+    replans("merge", merge, {});
+    SupportSetup raft = setup;
+    raft.choices.raft.thickness = setup.choices.raft.thickness + 0.5;  // the raft is part of that tree
+    replans("raft", raft, {});
+    TipEdit zone;
+    zone.kind = TipEdit::Kind::Zone;
+    zone.part = doc->parts()[0].id();
+    zone.at = {0, 0, 5};
+    zone.radius = kZoneRadius;
+    replans("a zone", setup, {zone});
+    // The part moved.
+    fruit::Placement p = doc->placement();
+    p.offset.x += 7;
+    doc->edit(p);
+    replans("moved", setup, {});
 }

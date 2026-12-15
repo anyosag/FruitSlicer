@@ -6,10 +6,12 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -21,6 +23,9 @@
 #include "Parts.h"
 #include "core/JobControl.h"
 #include "geometry/Transform.h"
+#include "layers/HollowAnalysis.h"
+#include "layers/IslandGraph.h"
+#include "layers/LayerStack.h"
 #include "mesh/Placement.h"
 #include "mesh/TriangleMesh.h"
 #include "support/DetailMap.h"
@@ -345,6 +350,42 @@ struct SupportPlan {
 // Each part's plan, by part id.
 using JobPlan = std::map<int, SupportPlan>;
 
+// Plans made already, each kept with everything the planner read to make it:
+// asked for the same again, it gives that one back instead of planning. One is
+// the planner's own plan for one part at one stop of How many (before the
+// supports are strengthened, which adds tips). It can be used from several
+// threads at once. Part ids and revisions start again in every job: clear it
+// when another job is opened.
+class PlanCache {
+public:
+    // The key is complete: planTipsAt reads nothing that is not here. Its
+    // `choices` are whole, the tree settings with them (supportLengthsOnModel
+    // builds the tree for them, and reads nearly all of it).
+    struct Key {
+        int part = -1;  // its id; -1 for a job of one part
+        SupportChoices choices;  // as resolved for the part, How many at the stop
+        bool on_plate = false;
+        int revision = -1;  // the parts' meshes and placements
+        std::int64_t settings = -1;  // Document::supportSettings: orientation, Hollow screen, held layers
+        std::shared_ptr<const HollowPlan> hollow;  // the very plan it was made on
+        std::vector<fruit::Vec3> visible;
+        std::vector<TipEdit> edits;  // all the job's: the zones come from every part's
+        int bottom_layers = 0, transition_layers = 0;
+        double plate_hold = 0;
+        bool operator==(const Key& o) const;
+    };
+    std::optional<SupportPlan> find(const Key& k) const;
+    void put(Key k, SupportPlan plan);  // replaces the one for that part and stop
+    void clear();
+    std::size_t size() const;  // plans kept
+    std::size_t hits() const;  // times a plan was found, since it was made (tests)
+
+private:
+    mutable std::mutex mu_;
+    mutable std::size_t hits_ = 0;
+    std::vector<std::pair<Key, SupportPlan>> kept_;
+};
+
 // What the replay-and-strengthen loop did (lowerPeak). rounds 0: it didn't
 // run, or found nothing to strengthen.
 struct PeakFix {
@@ -362,6 +403,23 @@ struct PeakFix {
     // place in the model, one bent by an off-centre pull, or a support's own rod.
     std::size_t left = 0;
     double seconds = 0;
+};
+
+struct RiskReport;
+
+// The print's layers as cut once, kept with the supports they are of so that
+// the checks after (checkRisk) don't cut and work them out again. Whatever is
+// null is cut or worked out again.
+struct PrintGeometry {
+    // The model's own layers as the print has them (a hollowed or drilled
+    // model's, else the model's, at kLayerHeight), the supports' alone, and
+    // the two together (`print` is of `model`: when checkRisk takes another
+    // model, it is not used).
+    std::shared_ptr<const fruit::LayerStack> model, supports, print;
+    // The model's parts in `model` as linked with `link_grow`, and the print's cups.
+    std::shared_ptr<const fruit::IslandGraph> parts;
+    double link_grow = 0;
+    std::shared_ptr<const fruit::HollowReport> cups;
 };
 
 struct SupportResult {
@@ -421,6 +479,11 @@ struct SupportResult {
     std::vector<RaftMade> rafts;
     JobPlan plans;  // each part's tips as planned, before hand edits (planned is them all, in the job's order)
     PeakFix peak;   // what the replay-and-strengthen loop did, when it ran (generate's lower_peak)
+    // Layers the checks cut already (null: none kept), and the replay lowerPeak
+    // ended with when it took the resin as it is (no paint): the same as
+    // checkRisk(doc, *this, ...) finds, for the same document.
+    std::shared_ptr<const PrintGeometry> geometry;
+    std::shared_ptr<const RiskReport> replay;
 
     std::size_t count(SupportProblem::Level l) const;
     const PartMade* partOfTip(std::size_t i) const;  // null: no such tip
@@ -447,7 +510,8 @@ fruit::TreeConfig treeConfig(const SupportChoices& c);
 // `lower_peak`: then replay the print and strengthen it where part of the
 // model may be lost (lowerPeak), as the app makes supports.
 SupportResult generate(const Document& doc, const SupportSetup& s, const std::vector<fruit::Vec3>& visible,
-                       const fruit::JobControl& ctl, const std::vector<TipEdit>& edits = {}, bool lower_peak = false);
+                       const fruit::JobControl& ctl, const std::vector<TipEdit>& edits = {}, bool lower_peak = false,
+                       PlanCache* cache = nullptr);  // `cache`: as for planJob
 // The same with `c` for every part, all on one raft (as jobs were made before
 // parts had their own): tests, and the orientation search's one part.
 SupportResult generate(const Document& doc, const SupportChoices& c, const std::vector<fruit::Vec3>& visible,
@@ -463,20 +527,25 @@ int plateHeldLayers(double held_mm);
 // The planner's tips for the whole job as one model, with `c`.
 SupportPlan planTips(const Document& doc, const SupportChoices& c, const std::vector<fruit::Vec3>& visible,
                      const fruit::JobControl& ctl, const std::vector<TipEdit>& edits = {});
-// Each part's tips, with its own choices and raft. `known`: plans made
-// already for some parts (for these choices), not made again.
+// Each part's tips, with its own choices and raft. The parts are planned side
+// by side. `known`: plans made already for some parts (for these choices), not
+// made again. `cache`: plans made before are used when they were made from the
+// same, and the ones made now are kept in it.
 JobPlan planJob(const Document& doc, const SupportSetup& s, const std::vector<fruit::Vec3>& visible,
-                const fruit::JobControl& ctl, const std::vector<TipEdit>& edits = {}, const JobPlan* known = nullptr);
+                const fruit::JobControl& ctl, const std::vector<TipEdit>& edits = {}, const JobPlan* known = nullptr,
+                PlanCache* cache = nullptr);
 // How many tips each stop of How many (1 to 5) would give each part, the
 // part's other choices as they are: what generate() would end with, hand
 // edits included, without building the supports. `known`: plans made already
 // at a part's own stop (planJob's), not made again; `plans`: every part's plan
-// at every stop.
+// at every stop; `cache`: as for planJob, each stop's plan kept as soon as it
+// is made, so counting again after being stopped goes on from there.
 using TipCounts = std::array<std::size_t, kQuickStops>;
 std::map<int, TipCounts> partTipCounts(const Document& doc, const SupportSetup& s,
                                        const std::vector<fruit::Vec3>& visible, const fruit::JobControl& ctl,
                                        const std::vector<TipEdit>& edits = {}, const JobPlan* known = nullptr,
-                                       std::map<int, std::array<SupportPlan, kQuickStops>>* plans = nullptr);
+                                       std::map<int, std::array<SupportPlan, kQuickStops>>* plans = nullptr,
+                                       PlanCache* cache = nullptr);
 // The job's tips at each stop of All parts' How many: a part with a How many
 // of its own keeps its own stop.
 TipCounts jobTipCounts(const std::map<int, TipCounts>& counts, const SupportSetup& s);
@@ -491,6 +560,7 @@ JobPlan splitPlan(const Document& doc, SupportPlan plan);
 struct RebuildCache {
     std::shared_ptr<const fruit::DetailMap> details;  // the job's slots and holes
     std::optional<double> model_mm3;                  // and what its layers hold (cut with them), mm³
+    std::shared_ptr<const fruit::LayerStack> model_layers;  // the model's own layers, at kLayerHeight
     // The job's model, indexed (the index points into this copy), and its
     // sharp edges: for the check after making.
     std::shared_ptr<const fruit::TriangleMesh> model;
@@ -560,8 +630,10 @@ SupportResult finishWithEdits(const Document& doc, const SupportChoices& c, Supp
 // round n "round n|pick", "round n|build <tips added> <made bigger>|…",
 // "round n|replay|…" and, built again without the tips that made it worse,
 // "round n|again|…"; each round as much of the bar as the most rounds share it.
+// `cache`: what finishWithEdits made of the job already (the one it was given
+// for `r`); none: a fresh one.
 SupportResult lowerPeak(const Document& doc, const SupportSetup& s, JobPlan plans, const std::vector<TipEdit>& edits,
-                        SupportResult r, const fruit::JobControl& ctl);
+                        SupportResult r, const fruit::JobControl& ctl, RebuildCache* cache = nullptr);
 inline constexpr int kPeakRounds = 6;
 // What the loop did, in a line for the Supports panel ("" when it didn't run).
 std::string peakLine(const PeakFix& f);

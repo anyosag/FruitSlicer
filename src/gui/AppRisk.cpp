@@ -64,7 +64,16 @@ void App::startRiskCheck() {
     std::weak_ptr<Document> target = doc_;
     // It gives way: other work started now doesn't wait for the step it is in.
     jobs_.startGivingWay(
-        kRiskJob, [snap, sup, out](const fruit::JobControl& ctl) { *out = checkRisk(*snap, *sup, ctl); },
+        kRiskJob,
+        [snap, sup, out](const fruit::JobControl& ctl) {
+            // The loop's last replay, when it took the resin as it is, is this check but for the paint.
+            if (sup->replay) {
+                *out = *sup->replay;
+                paintRisk(*snap, *out, ctl);
+            } else {
+                *out = checkRisk(*snap, *sup, ctl);
+            }
+        },
         [this, target, sup, out, generation](std::exception_ptr err) {
             const auto d = target.lock();
             if (!d) return;

@@ -23,6 +23,7 @@ namespace gui {
 
 class Document;
 struct SupportResult;
+struct PrintGeometry;
 struct LayerImage;
 
 // How likely, as the screens colour it: from 1 in 20, 1 in 5 and 1 in 2.
@@ -120,6 +121,9 @@ struct RiskReport {
     HeatPaint heat[2];
     std::vector<float> layer_heat[2];
     double seconds = 0;
+    // The layers it was worked on, with the model's parts and the print's cups (null: none kept); for the
+    // next check of the same supports (SupportResult::geometry).
+    std::shared_ptr<const PrintGeometry> geometry;
 };
 
 // The Checks row: green with nothing to show, else what to look at.
@@ -149,8 +153,11 @@ struct ModelKept {
     double link_grow = 0;                                // ... and how they were linked
     std::shared_ptr<const fruit::IslandGraph> parts;
 };
+// With `sup.geometry` the layers, the model's parts and the cups it has are used, not worked out again.
 RiskReport checkRisk(const Document& doc, const SupportResult& sup, const fruit::JobControl& ctl, bool paint = true,
                      double weaker = 1.0, ModelKept* kept = nullptr);
+// The paint of a report made with `paint` false (the rest of checkRisk's last step, for the same document).
+void paintRisk(const Document& doc, RiskReport& report, const fruit::JobControl& ctl);
 
 // Its places from the engine's result (checkRisk does this; apart, for tests).
 // `usable` is the share of a tip's half-fail load it is trusted with.

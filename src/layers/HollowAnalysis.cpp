@@ -138,6 +138,7 @@ HollowReport findHollows(const LayerStack& layers, double min_area, double min_v
     std::vector<Hollow> hollows;
     std::vector<std::vector<int>> by_layer(n);
     std::vector<Paths> filled(n);  // material + enclosed holes (outer contours only)
+    std::vector<std::vector<BBox2>> filled_box(n);  // each of those outlines' box
     std::vector<std::vector<double>> group_cured(n);  // what cures inside each outermost polygon
     // Each layer on its own (in parallel), then numbered in layer order.
     std::vector<std::vector<Hollow>> holes_in(n);
@@ -153,6 +154,7 @@ HollowReport findHollows(const LayerStack& layers, double min_area, double min_v
         // Every hole filled: the outlines of the outermost polygons.
         for (size_t i = 0; i < tree.Count(); ++i) {
             filled[L].push_back(oriented(tree.Child(i)->Polygon(), true));
+            filled_box[L].push_back(bbox(filled[L].back()));
             group_cured[L].push_back(material(*tree.Child(i)));
         }
     });
@@ -175,7 +177,12 @@ HollowReport findHollows(const LayerStack& layers, double min_area, double min_v
         // Under the first layer is the plate, which seals it.
         if (L < 0) return false;
         if (L >= static_cast<long>(n)) return true;
-        return std::abs(area(difference(h.shape, filled[L]))) > 1e-4;
+        // Only the outlines whose box meets the hollow's can take any of it
+        // (a print has hundreds of columns on a layer, far from most holes).
+        Paths near;
+        for (size_t i = 0; i < filled[L].size(); ++i)
+            if (filled_box[L][i].overlaps(h.box)) near.push_back(filled[L][i]);
+        return std::abs(area(difference(h.shape, near))) > 1e-4;
     };
     // The geometry for each hollow in parallel; the joins after, in order.
     std::vector<std::vector<int>> joins(hollows.size());

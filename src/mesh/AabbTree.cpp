@@ -126,6 +126,13 @@ int32_t AabbTree::buildNode(int32_t begin, int32_t end, std::vector<Vec3>& centr
     return idx;
 }
 
+namespace {
+
+// Deeper than any tree build() makes (median splits: about log2 of the faces).
+constexpr int kMaxStack = 128;
+
+}  // namespace
+
 std::optional<RayHit> AabbTree::raycast(const Vec3& o, const Vec3& dir, double t_max, double t_min) const {
     if (nodes_.empty()) return std::nullopt;
     const double len = norm(dir);
@@ -134,10 +141,11 @@ std::optional<RayHit> AabbTree::raycast(const Vec3& o, const Vec3& dir, double t
     const Vec3 inv{1.0 / d.x, 1.0 / d.y, 1.0 / d.z};
     std::optional<RayHit> best;
     double best_t = t_max;
-    std::vector<int32_t> stack{0};
-    while (!stack.empty()) {
-        const Node& node = nodes_[stack.back()];
-        stack.pop_back();
+    int32_t stack[kMaxStack];
+    int top = 0;
+    stack[top++] = 0;
+    while (top > 0) {
+        const Node& node = nodes_[stack[--top]];
         if (!rayBox(node.box, o, inv, t_min, best_t)) continue;
         if (node.left < 0) {
             for (int32_t i = node.begin; i < node.end; ++i) {
@@ -151,8 +159,9 @@ std::optional<RayHit> AabbTree::raycast(const Vec3& o, const Vec3& dir, double t
                 }
             }
         } else {
-            stack.push_back(node.left);
-            stack.push_back(node.right);
+            if (top + 2 > kMaxStack) throw std::logic_error("AabbTree: ray stack overflow");
+            stack[top++] = node.left;
+            stack[top++] = node.right;
         }
     }
     return best;
@@ -164,10 +173,11 @@ bool AabbTree::anyHit(const Vec3& o, const Vec3& dir, double t_max, double t_min
     if (len <= 0) return false;
     const Vec3 d = dir / len;
     const Vec3 inv{1.0 / d.x, 1.0 / d.y, 1.0 / d.z};
-    std::vector<int32_t> stack{0};
-    while (!stack.empty()) {
-        const Node& node = nodes_[stack.back()];
-        stack.pop_back();
+    int32_t stack[kMaxStack];
+    int top = 0;
+    stack[top++] = 0;
+    while (top > 0) {
+        const Node& node = nodes_[stack[--top]];
         if (!rayBox(node.box, o, inv, t_min, t_max)) continue;
         if (node.left < 0) {
             for (int32_t i = node.begin; i < node.end; ++i) {
@@ -177,8 +187,9 @@ bool AabbTree::anyHit(const Vec3& o, const Vec3& dir, double t_max, double t_min
                 if (t > t_min && t <= t_max) return true;
             }
         } else {
-            stack.push_back(node.left);
-            stack.push_back(node.right);
+            if (top + 2 > kMaxStack) throw std::logic_error("AabbTree: ray stack overflow");
+            stack[top++] = node.left;
+            stack[top++] = node.right;
         }
     }
     return false;
@@ -191,9 +202,6 @@ struct Visit {
     int32_t node;
     double d2;
 };
-
-// Deeper than any tree build() makes (median splits: about log2 of the faces).
-constexpr int kMaxStack = 128;
 
 }  // namespace
 

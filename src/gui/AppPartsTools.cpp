@@ -323,6 +323,7 @@ void App::forgetJobTools() {
     tip_counts_tried_.reset();
     tip_plans_for_.reset();
     tip_plans_ = {};
+    plan_cache_->clear();
     ahead_.reset();
     ahead_out_.reset();
     ahead_for_.reset();

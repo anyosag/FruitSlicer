@@ -672,3 +672,94 @@ TEST_CASE("Risk: the strengthening loop leaves tips whose letting go costs none 
     CHECK(same.peak.enlarged + same.peak.added == 0);
     CHECK_THAT(peakLine(same.peak), ContainsSubstring("so no tips were needed."));
 }
+
+TEST_CASE("Risk: the loop works with and without a cache passed, and a check after it reuses what it cut",
+          "[gui][risk][slow]") {
+    const auto path = testfiles::temp() / "risk_test_plate_reuse.stl";
+    fruit::writeStl(path.string(), fruit::makeBox({0, 0, 6}, {20, 20, 7}));
+    auto doc = loadDocument(path.string(), fruit::PrinterProfile::saturn4Ultra16k(), fruit::JobControl::none());
+    std::filesystem::remove(path);
+    REQUIRE(doc);
+    const auto none = fruit::JobControl::none();
+    const SupportResult full = generate(*doc, SupportChoices{}, {}, none);
+    JobPlan thin = full.plans;
+    for (auto& [part, plan] : thin) {
+        std::vector<fruit::SupportPoint> kept;
+        for (std::size_t i = 0; i < plan.points.size(); i += 4) kept.push_back(plan.points[i]);
+        plan.points = kept;
+    }
+    // The loop on its own, and with the cache the first making filled.
+    const SupportResult weak = finishWithEdits(*doc, full.setup, thin, {}, none);
+    RebuildCache cache;
+    const SupportResult weak_c = finishWithEdits(*doc, full.setup, thin, {}, none, &cache);
+    const SupportResult alone = lowerPeak(*doc, full.setup, thin, {}, weak, none);
+    const SupportResult shared = lowerPeak(*doc, full.setup, thin, {}, weak_c, none, &cache);
+    REQUIRE(alone.peak.ran);
+    CHECK(alone.peak.rounds >= 1);
+    CHECK(shared.peak.rounds == alone.peak.rounds);
+    CHECK(shared.peak.added == alone.peak.added);
+    CHECK(shared.peak.enlarged == alone.peak.enlarged);
+    CHECK(shared.peak.lost_after == alone.peak.lost_after);
+    CHECK(shared.peak.mm3_after == alone.peak.mm3_after);
+    REQUIRE(shared.points.size() == alone.points.size());
+    for (std::size_t i = 0; i < alone.points.size(); ++i) {
+        CHECK(shared.points[i].id == alone.points[i].id);
+        CHECK(shared.points[i].tip_diameter == alone.points[i].tip_diameter);
+    }
+    CHECK(shared.mesh.vertices.size() == alone.mesh.vertices.size());
+    CHECK(shared.tree.pillars.size() == alone.tree.pillars.size());
+    CHECK(shared.problems.size() == alone.problems.size());
+    // One index of the model for the whole of it.
+    CHECK(cache.model_index->mesh() == cache.model.get());
+    REQUIRE(shared.geometry);
+    REQUIRE(shared.geometry->print);
+    CHECK(shared.geometry->cups);  // worked out once, for the print as it ended
+    CHECK_FALSE(shared.replay);    // a resin whose tips nothing measured: the loop's replay is a step weaker
+}
+
+TEST_CASE("Risk: a check of supports the loop ended on reuses its layers and its replay, with the same numbers",
+          "[gui][risk][slow]") {
+    const auto path = testfiles::temp() / "risk_test_plate_follow.stl";
+    fruit::writeStl(path.string(), fruit::makeBox({0, 0, 6}, {20, 20, 7}));
+    auto doc = loadDocument(path.string(), fruit::PrinterProfile::saturn4Ultra16k(), fruit::JobControl::none());
+    std::filesystem::remove(path);
+    REQUIRE(doc);
+    const auto none = fruit::JobControl::none();
+    // With the tips' strengths measured, the loop replays with the resin as it is: that replay is the app's.
+    SupportChoices c;
+    c.profile["capacity_table"] = {{0.2, 2.5}, {0.3, 2.5}, {0.4, 5.2}, {0.6, 10.5}};
+    const SupportResult sup = generate(*doc, oneRaft(*doc, c), {}, none, {}, true);
+    REQUIRE(sup.peak.ran);
+    REQUIRE(sup.peak.weaker == 1.0);
+    REQUIRE(sup.geometry);
+    REQUIRE(sup.replay);
+    // The same supports without what was kept: checked from nothing.
+    SupportResult bare = sup;
+    bare.geometry.reset();
+    bare.replay.reset();
+    const RiskReport fresh = checkRisk(*doc, bare, none, false);
+    const RiskReport again = checkRisk(*doc, sup, none, false);  // the layers, parts and cups kept
+    const RiskReport& kept = *sup.replay;
+    for (const RiskReport* r : {&again, &kept}) {
+        REQUIRE(r->result);
+        CHECK(r->result->stats.replays == fresh.result->stats.replays);
+        CHECK(r->result->stats.whole_chance == fresh.result->stats.whole_chance);
+        CHECK(r->result->stats.expected_loss == fresh.result->stats.expected_loss);
+        CHECK(r->result->stats.worst_closeness == fresh.result->stats.worst_closeness);
+        CHECK(r->result->stats.cup_layers == fresh.result->stats.cup_layers);
+        CHECK(r->places_found == fresh.places_found);
+        CHECK(r->places.size() == fresh.places.size());
+        CHECK(r->tips.size() == fresh.tips.size());
+        CHECK(r->cups == fresh.cups);
+        CHECK(r->layer_heat[0] == fresh.layer_heat[0]);
+        CHECK(r->layer_heat[1] == fresh.layer_heat[1]);
+    }
+    // The follow-up job only paints what the loop left: the same picture as the whole check.
+    RiskReport painted = kept;
+    paintRisk(*doc, painted, none);
+    const RiskReport whole = checkRisk(*doc, bare, none, true);
+    for (int h = 0; h < 2; ++h)
+        for (int s = 0; s < kHeatSteps; ++s)
+            CHECK(painted.heat[h].steps[s].faces.size() == whole.heat[h].steps[s].faces.size());
+    CHECK(painted.heat[0].any() == whole.heat[0].any());
+}

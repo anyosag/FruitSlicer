@@ -81,8 +81,9 @@ constexpr double kSameSpot = 0.01;
 
 class Builder {
 public:
-    Builder(const TriangleMesh& m, const TreeConfig& c, double min_raft)
-        : mesh_(m), cfg_(c), tree_(m), first_layers_(std::max(min_raft, 0.5)) {
+    // `index`: an index of `m` made already (it must be of a mesh with the same faces as `m`), or none.
+    Builder(const TriangleMesh& m, const TreeConfig& c, double min_raft, const AabbTree* index = nullptr)
+        : mesh_(m), cfg_(c), tree_(index ? *index : own_.emplace(m)), first_layers_(std::max(min_raft, 0.5)) {
         out_.raft_top = cfg_.raft == RaftStyle::None ? 0.0 : std::max(cfg_.raft_thickness, min_raft);
     }
 
@@ -498,7 +499,8 @@ private:
 
     const TriangleMesh& mesh_;
     const TreeConfig& cfg_;
-    AabbTree tree_;
+    std::optional<AabbTree> own_;  // the index when none was given (before `tree_`: made first)
+    const AabbTree& tree_;
     // How high the long-exposure layers reach (and a little above): what
     // stands on the plate there cures wider than drawn.
     double first_layers_ = 0.5;
@@ -1697,6 +1699,12 @@ void appendTree(SupportTree& into, const SupportTree& from, int point_offset) {
 SupportTree buildSupportTree(const TriangleMesh& model, const std::vector<SupportPoint>& points, const TreeConfig& cfg,
                              double min_raft_thickness, const JobControl& ctl) {
     Builder b(model, cfg, min_raft_thickness);
+    return b.run(points, ctl);
+}
+
+SupportTree buildSupportTree(const TriangleMesh& model, const AabbTree& index, const std::vector<SupportPoint>& points,
+                             const TreeConfig& cfg, double min_raft_thickness, const JobControl& ctl) {
+    Builder b(model, cfg, min_raft_thickness, &index);
     return b.run(points, ctl);
 }
 

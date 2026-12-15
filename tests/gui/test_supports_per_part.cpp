@@ -24,6 +24,7 @@
 #include "Print.h"
 #include "Supports.h"
 #include "mesh/ModelLoad.h"
+#include "core/Parallel.h"
 #include "mesh/Primitives.h"
 
 using namespace gui;
@@ -71,6 +72,24 @@ double usualSize(const SupportResult& r, int id) {
     for (const auto& [d, k] : n)
         if (k > most) most = k, best = d;
     return best;
+}
+
+// Whether two jobs' plans are the same tips, warnings and edits, to the last digit.
+bool samePlans(const JobPlan& a, const JobPlan& b) {
+    if (a.size() != b.size()) return false;
+    for (const auto& [id, p] : a) {
+        const auto it = b.find(id);
+        if (it == b.end() || p.points.size() != it->second.points.size() || p.warnings.size() != it->second.warnings.size() ||
+            !(p.edits == it->second.edits) || p.held_min != it->second.held_min || p.held_max != it->second.held_max)
+            return false;
+        for (std::size_t i = 0; i < p.points.size(); ++i) {
+            const fruit::SupportPoint &x = p.points[i], &y = it->second.points[i];
+            if (x.pos.x != y.pos.x || x.pos.y != y.pos.y || x.pos.z != y.pos.z || x.tip_diameter != y.tip_diameter ||
+                x.category != y.category || x.id != y.id)
+                return false;
+        }
+    }
+    return true;
 }
 
 const SupportCheck* check(const SupportResult& r, const std::string& title) {
@@ -245,26 +264,63 @@ struct Reports {
     }
 };
 
-TEST_CASE("Supports per part: each part's stretch of the bar goes by the planning it asks for", "[gui][supports][parts]") {
-    // A 6 mm cube, then a 24 mm one: the big one's sides cross four times as many layers. Sharing the bar equally,
-    // the bar went to half way while the small one was planned, then stood there while the big one was.
+TEST_CASE("Supports per part: the parts are planned side by side, and the bar goes by the planning each asks for",
+          "[gui][supports][parts]") {
+    // A 6 mm cube, then a 24 mm one: the big one's sides cross four times as many layers. The parts are planned
+    // together, each counting for the planning it asks for: the bar is not stood at half way by the small one.
     const auto doc = jobOf({partOf(cube(6), "small", {-20, 0}), partOf(cube(24), "big", {20, 0})});
     Reports plan;
     planJob(*doc, doc->supports.setup(), {}, plan.control());
     CHECK(plan.monotonic());
     CHECK(plan.seen.back().second == Approx(1.0));
-    const double big = plan.firstOf("part 2/2|");
-    CHECK(big > 0.1);
-    CHECK(big < 0.35);  // about a fifth of the way
+    CHECK(plan.firstOf("part 1/2|") >= 0);
+    CHECK(plan.firstOf("part 2/2|") >= 0);
+    // Neither part has half the bar to itself: at the first report from the big one's planning, the small
+    // one's share (a fifth of it) cannot have taken more than that.
+    CHECK(plan.firstOf("part 2/2|") < 0.35);
 
-    // The counts for each stop of How many: the five stops of a part side by side fill its stretch together, so
-    // the bar is where the small part's stretch ends when the big one starts, not at the end of the bar's half.
+    // The counts for each stop of How many: the parts side by side, and in each the five stops together.
     Reports counts;
     const auto tips = partTipCounts(*doc, doc->supports.setup(), {}, counts.control());
     REQUIRE(tips.size() == 2);
     CHECK(counts.monotonic());
     CHECK(counts.seen.back().second == Approx(1.0));
-    CHECK(counts.firstOf("part 2/2|") == Approx(big).margin(0.02));
+    CHECK(counts.firstOf("part 2/2|") < 0.35);
+}
+
+TEST_CASE("Supports per part: plans made side by side are the plans made one by one", "[gui][supports][parts][slow]") {
+    const auto doc = twoCubes(20);
+    doc->supports.own[doc->parts()[1].id()].how_many = 2;  // a part with stops below the centre to plan too
+    const SupportSetup setup = doc->supports.setup();
+    const JobPlan together = planJob(*doc, setup, {}, fruit::JobControl::none());
+    fruit::setDefaultThreads(1);  // one part at a time
+    const JobPlan one_by_one = planJob(*doc, setup, {}, fruit::JobControl::none());
+    fruit::setDefaultThreads(0);
+    REQUIRE(together.size() == 2);
+    CHECK(samePlans(together, one_by_one));
+    // And with one part's plan known already, the other is the same as it was.
+    JobPlan known;
+    known[doc->parts()[0].id()] = together.at(doc->parts()[0].id());
+    CHECK(samePlans(planJob(*doc, setup, {}, fruit::JobControl::none(), {}, &known), together));
+}
+
+TEST_CASE("Supports per part: a change to one part's own settings plans that part again, not the other",
+          "[gui][supports][parts][slow]") {
+    const auto doc = twoCubes(20);
+    const int a = doc->parts()[0].id(), b = doc->parts()[1].id();
+    PlanCache cache;
+    const JobPlan first = planJob(*doc, doc->supports.setup(), {}, fruit::JobControl::none(), {}, nullptr, &cache);
+    CHECK(cache.size() == 2);
+    CHECK(cache.hits() == 0);
+    // The same again: both from the cache.
+    CHECK(samePlans(planJob(*doc, doc->supports.setup(), {}, fruit::JobControl::none(), {}, nullptr, &cache), first));
+    CHECK(cache.hits() == 2);
+    // The second part's Tip size: its plan is made again, the first's is not.
+    doc->supports.own[b].usual_tip = 3;
+    const JobPlan changed = planJob(*doc, doc->supports.setup(), {}, fruit::JobControl::none(), {}, nullptr, &cache);
+    CHECK(cache.hits() == 3);
+    CHECK(samePlans(changed, planJob(*doc, doc->supports.setup(), {}, fruit::JobControl::none())));
+    CHECK(changed.at(a).points.size() == first.at(a).points.size());
 }
 
 TEST_CASE("Supports per part: a part on the plate beside a part on a raft", "[gui][supports][parts][slow]") {

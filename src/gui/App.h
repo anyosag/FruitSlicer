@@ -1010,6 +1010,9 @@ private:
     // The plans the tip counts made, by part and stop, for these inputs (every How many at the centre).
     std::map<int, std::array<SupportPlan, kQuickStops>> tip_plans_;
     std::optional<SupportInputs> tip_plans_for_;
+    // The planner's own plans for each part and stop, each kept with what it was made from: generating again, or
+    // counting tips again after being stopped, plans only what has changed.
+    std::shared_ptr<PlanCache> plan_cache_ = std::make_shared<PlanCache>();
     void startSupportsAhead();
     void installSupports(const std::shared_ptr<Document>& d, std::shared_ptr<const SupportResult> r, int rev,
                          std::int64_t settings);

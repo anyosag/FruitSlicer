@@ -269,6 +269,12 @@ double bottomLayerGap(double gap, double light_ratio);
 SupportTree buildSupportTree(const TriangleMesh& model, const std::vector<SupportPoint>& points,
                              const TreeConfig& cfg, double min_raft_thickness,
                              const JobControl& ctl = JobControl::none());
+// The same with `index` of the model made already (an index of a mesh with the
+// same faces as `model`, kept alive while this runs): each tree then does not
+// index the whole model again.
+SupportTree buildSupportTree(const TriangleMesh& model, const AabbTree& index, const std::vector<SupportPoint>& points,
+                             const TreeConfig& cfg, double min_raft_thickness,
+                             const JobControl& ctl = JobControl::none());
 
 // For the planner's rule on each tip's own load (PointGenOptions::support_lengths):
 // how long the support under each of `points` would be if the tree were built
